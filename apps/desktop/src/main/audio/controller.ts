@@ -3,6 +3,7 @@ import type { MainIpc, WebContentsLike } from '@murmur/shared'
 import { AUDIO } from '../config'
 import { createLogger, type Logger } from '../logging'
 import type { AudioController } from '../dictation/orchestrator'
+import { createTransportLookup, degradesPlayback, type InputTransport } from './transport'
 
 /**
  * Drives the hidden capture renderer over IPC (PLAN §3.1, §5).
@@ -44,16 +45,37 @@ export class CaptureController implements AudioController {
   readonly #leases = new Set<symbol>()
   /** True while the dictation path has the mic open, via the legacy calls. */
   #dictating = false
+  readonly #transportOf: (deviceId: string | null) => InputTransport
 
   constructor(options: {
     ipc: MainIpc
     /** The capture window's web contents, or `null` if it is gone. */
     target: () => WebContentsLike | null
+    /** How a device id maps to a transport; injected so tests need no hardware. */
+    transportOf?: (deviceId: string | null) => InputTransport
     log?: Logger
   }) {
     this.#ipc = options.ipc
     this.#target = options.target
+    this.#transportOf = options.transportOf ?? createTransportLookup()
     this.#log = options.log ?? createLogger('audio')
+  }
+
+  /**
+   * Whether holding the current microphone open costs the user their audio.
+   *
+   * On a Bluetooth headset it does: the link cannot carry playback and a
+   * microphone at once, so the mic being open halves the output sample rate
+   * for as long as it stays open. The warm window then stops being free — it
+   * is a minute of degraded music after every utterance, and the startup warm
+   * is a minute of it before the user has said anything.
+   */
+  #costsPlayback(): boolean {
+    try {
+      return degradesPlayback(this.#transportOf(this.#deviceId))
+    } catch {
+      return false
+    }
   }
 
   /** True while any consumer wants frames. */
@@ -86,6 +108,14 @@ export class CaptureController implements AudioController {
 
   warm(deviceId: string | null): void {
     this.#deviceId = deviceId
+    // Warming a Bluetooth microphone is not a free head start: it opens the
+    // mic, which drops the headset out of high-quality playback until the
+    // window expires. Nobody has asked to dictate yet, so there is nothing
+    // here worth spoiling an hour of music for.
+    if (this.#costsPlayback()) {
+      this.#log.info('not warming a Bluetooth microphone — it would degrade playback')
+      return
+    }
     this.#send('warm', deviceId)
     this.#armWarmTimer()
   }
@@ -113,8 +143,11 @@ export class CaptureController implements AudioController {
       this.#send('start', deviceId)
       this.#clearWarmTimer()
     } else {
-      this.#send('warm', deviceId)
-      this.#armWarmTimer()
+      // Through `warm` rather than sending it directly, so switching *to* a
+      // headset does not open its microphone only to release it a moment
+      // later — an open and close is a profile switch each way, which is a
+      // glitch in whatever the user is listening to for no gain at all.
+      this.warm(deviceId)
     }
   }
 
@@ -158,6 +191,16 @@ export class CaptureController implements AudioController {
   #armWarmTimer(): void {
     this.#clearWarmTimer()
     if (AUDIO.warmIdleMs <= 0) return
+    // The trade the warm window makes — a held stream against a cold start —
+    // is a good one on a built-in microphone and a bad one on a headset,
+    // where the cost is not a lit indicator but a minute of degraded audio in
+    // the user's ears. Release now and pay the profile switch on the next
+    // press instead.
+    if (this.#costsPlayback()) {
+      this.#log.debug('releasing a Bluetooth microphone rather than holding it warm')
+      this.#send('release', this.#deviceId)
+      return
+    }
     this.#warmTimer = setTimeout(() => {
       this.#warmTimer = null
       // Re-check: a lease taken while the timer was pending must win.

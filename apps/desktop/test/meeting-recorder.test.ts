@@ -83,6 +83,7 @@ function fakeSystemAudio(): SystemAudioSource & { emit: SystemAudioListener } {
 function build(options: { texts?: string[]; settings?: Partial<Settings['meetings']> } = {}) {
   const frames = new FrameBus()
   const capture = new CaptureController({
+    transportOf: () => 'builtIn' as never,
     ipc: { emit: () => {} } as never,
     target: () => ({}) as never,
     log: createNullLogger(),
@@ -164,6 +165,7 @@ describe('MeetingRecorder', () => {
     const systemAudio = fakeSystemAudio()
     const recorder = new MeetingRecorder({
       capture: new CaptureController({
+        transportOf: () => 'builtIn' as never,
         ipc: { emit: () => {} } as never,
         target: () => ({}) as never,
         log: createNullLogger(),
@@ -198,6 +200,7 @@ describe('MeetingRecorder', () => {
     const { recorder, frames } = build()
     const withoutEngine = new MeetingRecorder({
       capture: new CaptureController({
+        transportOf: () => 'builtIn' as never,
         ipc: { emit: () => {} } as never,
         target: () => ({}) as never,
         log: createNullLogger(),
@@ -233,6 +236,7 @@ describe('MeetingRecorder', () => {
     }
     const micOnly = new MeetingRecorder({
       capture: new CaptureController({
+        transportOf: () => 'builtIn' as never,
         ipc: { emit: () => {} } as never,
         target: () => ({}) as never,
         log: createNullLogger(),

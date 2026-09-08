@@ -16,7 +16,16 @@ interface Sent {
   deviceId: string | null
 }
 
-function build(): { controller: CaptureController; sent: Sent[] } {
+/**
+ * `transportOf` is always injected, never left to the default.
+ *
+ * The default asks CoreAudio what is really plugged in, and the warm window is
+ * now skipped for a Bluetooth microphone — so leaving it out makes every timing
+ * assertion below depend on whether whoever runs the suite is wearing
+ * headphones. It passed in CI, where the native module is a stub, and failed on
+ * the machine this was written on.
+ */
+function build(transport = 'builtIn'): { controller: CaptureController; sent: Sent[] } {
   const sent: Sent[] = []
   const controller = new CaptureController({
     ipc: {
@@ -25,6 +34,7 @@ function build(): { controller: CaptureController; sent: Sent[] } {
       },
     } as never,
     target: () => ({}) as never,
+    transportOf: () => transport as never,
     log: createNullLogger(),
   })
   return { controller, sent }
@@ -129,5 +139,80 @@ describe('CaptureController leases', () => {
 
     vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
     expect(last(sent)).toBe('release')
+  })
+})
+
+describe('a microphone that costs playback to hold', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  it('releases a Bluetooth mic instead of holding it warm', () => {
+    // The warm window trades a held stream for a faster next press. On a
+    // headset the stream is not free: the link cannot carry playback and a
+    // microphone at once, so holding it means a minute of degraded audio in
+    // the user's ears after every utterance.
+    const { controller, sent } = build('bluetooth')
+    controller.start('airpods')
+    controller.stop()
+    expect(last(sent)).toBe('release')
+
+    // And nothing is left armed to fire later.
+    const count = sent.length
+    vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
+    expect(sent).toHaveLength(count)
+  })
+
+  it('still holds a built-in mic warm', () => {
+    const { controller, sent } = build('builtIn')
+    controller.start('built-in')
+    controller.stop()
+    expect(last(sent)).toBe('stop')
+    vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
+    expect(last(sent)).toBe('release')
+  })
+
+  it('does not warm a Bluetooth mic at startup', () => {
+    // Warming opens the microphone, which is what drops the headset out of
+    // high-quality playback. Nobody has asked to dictate yet.
+    const { controller, sent } = build('bluetooth')
+    controller.warm('airpods')
+    expect(sent).toHaveLength(0)
+  })
+
+  it('warms anything else at startup, as before', () => {
+    const { controller, sent } = build('usb')
+    controller.warm('podcast-mic')
+    expect(last(sent)).toBe('warm')
+  })
+
+  it('changes nothing when the transport cannot be identified', () => {
+    // An explicitly chosen device that cannot be matched back to CoreAudio
+    // reports `unknown`, and a guess either way is worse than the status quo.
+    const { controller, sent } = build('unknown')
+    controller.start('mystery')
+    controller.stop()
+    expect(last(sent)).toBe('stop')
+    vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
+    expect(last(sent)).toBe('release')
+  })
+
+  it('does not open a headset mic just to close it when switching to one', () => {
+    // `setDevice` re-opens at whatever level the current holders need. With
+    // nothing holding, that is a warm — and warming a headset opens the mic,
+    // which is the profile switch this whole change exists to avoid.
+    const { controller, sent } = build('bluetooth')
+    controller.setDevice('airpods')
+    expect(sent.map((s) => s.action)).toEqual(['release'])
+  })
+
+  it('keeps the mic while a meeting holds a lease, whatever the transport', () => {
+    // The lease rule outranks this: a headset mid-meeting must not be released
+    // because dictation finished.
+    const { controller, sent } = build('bluetooth')
+    const lease = controller.acquire('meeting')
+    controller.start('airpods')
+    controller.stop()
+    expect(last(sent)).not.toBe('release')
+    lease.release()
   })
 })
