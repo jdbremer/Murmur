@@ -1,9 +1,7 @@
 import type { MainIpc, WebContentsLike } from '@murmur/shared'
 
-import { AUDIO } from '../config'
 import { createLogger, type Logger } from '../logging'
 import type { AudioController } from '../dictation/orchestrator'
-import { createTransportLookup, degradesPlayback, type InputTransport } from './transport'
 
 /**
  * Drives the hidden capture renderer over IPC (PLAN §3.1, §5).
@@ -12,21 +10,27 @@ import { createTransportLookup, degradesPlayback, type InputTransport } from './
  * needs it for a few seconds at a time, and the meeting recorder, which needs
  * it for an hour. So the mic is held by **leases** rather than by whoever
  * called `start()` last — the stream stays open while any lease is held, and
- * the warm window only begins once the last one is released.
+ * closes as soon as the last one goes.
  *
- * ### The warm window
+ * ### The microphone is open only while something is using it
  *
- * After an utterance the stream is left open for {@link AUDIO.warmIdleMs} so
- * the next hotkey-down does not pay `getUserMedia`'s cold-start cost (~200–400
- * ms, a third of the latency budget in PLAN §7.3). After that it is released,
- * because holding a mic stream open forever lights the macOS recording
- * indicator and is exactly the kind of thing that makes a privacy-first app
- * look dishonest.
+ * There used to be a warm window: the stream was left open for a minute after
+ * an utterance so the next hotkey-down did not pay `getUserMedia`'s cold start
+ * (~210 ms on a built-in mic). It bought real latency, and it cost more than
+ * it bought.
  *
- * That timer is why leases exist rather than a plain counter. `setDevice` used
- * to send `release` then `warm`, and `warm` arms the timer — so changing the
- * microphone five minutes into a forty-minute meeting would have released the
- * stream mid-recording, silently, with no error anywhere.
+ * On a Bluetooth headset the open stream is not idle. The link cannot carry
+ * high-quality playback and a microphone at once, so for the whole minute the
+ * headset stays in a voice profile — measured on AirPods Pro 3, output drops
+ * from 48 kHz to 24 kHz and music turns to phone-call quality. And on any
+ * device, macOS lights its orange recording indicator for as long as a stream
+ * is open, so the window was also a minute of telling the user it was
+ * listening after they had stopped.
+ *
+ * Releasing on button-up makes the indicator mean exactly what it says. The
+ * price is paid where it is visible and understood: the first moments of an
+ * utterance now come from a cold device, so {@link AUDIO.preRollMs} has less
+ * to work with than it used to.
  */
 
 export interface CaptureLease {
@@ -39,43 +43,21 @@ export class CaptureController implements AudioController {
   readonly #ipc: MainIpc
   readonly #target: () => WebContentsLike | null
   readonly #log: Logger
-  #warmTimer: NodeJS.Timeout | null = null
   #deviceId: string | null = null
   /** Held by anything that needs frames right now. */
   readonly #leases = new Set<symbol>()
   /** True while the dictation path has the mic open, via the legacy calls. */
   #dictating = false
-  readonly #transportOf: (deviceId: string | null) => InputTransport
 
   constructor(options: {
     ipc: MainIpc
     /** The capture window's web contents, or `null` if it is gone. */
     target: () => WebContentsLike | null
-    /** How a device id maps to a transport; injected so tests need no hardware. */
-    transportOf?: (deviceId: string | null) => InputTransport
     log?: Logger
   }) {
     this.#ipc = options.ipc
     this.#target = options.target
-    this.#transportOf = options.transportOf ?? createTransportLookup()
     this.#log = options.log ?? createLogger('audio')
-  }
-
-  /**
-   * Whether holding the current microphone open costs the user their audio.
-   *
-   * On a Bluetooth headset it does: the link cannot carry playback and a
-   * microphone at once, so the mic being open halves the output sample rate
-   * for as long as it stays open. The warm window then stops being free — it
-   * is a minute of degraded music after every utterance, and the startup warm
-   * is a minute of it before the user has said anything.
-   */
-  #costsPlayback(): boolean {
-    try {
-      return degradesPlayback(this.#transportOf(this.#deviceId))
-    } catch {
-      return false
-    }
   }
 
   /** True while any consumer wants frames. */
@@ -90,7 +72,6 @@ export class CaptureController implements AudioController {
   // one part of the app with the least room for error.
 
   start(deviceId: string | null): void {
-    this.#clearWarmTimer()
     this.#deviceId = deviceId
     this.#dictating = true
     this.#send('start', deviceId)
@@ -99,29 +80,17 @@ export class CaptureController implements AudioController {
   stop(): void {
     if (!this.#dictating) return
     this.#dictating = false
-    // A meeting may still be recording; only step down to `warm` when nothing
-    // else is listening, and only arm the release timer if nothing is.
+    // A meeting may still be recording, and it outranks this: releasing here
+    // would take the microphone out from under an hour-long recording because
+    // a three-second dictation finished.
     if (this.#leases.size > 0) return
-    this.#send('stop', this.#deviceId)
-    this.#armWarmTimer()
-  }
-
-  warm(deviceId: string | null): void {
-    this.#deviceId = deviceId
-    // Warming a Bluetooth microphone is not a free head start: it opens the
-    // mic, which drops the headset out of high-quality playback until the
-    // window expires. Nobody has asked to dictate yet, so there is nothing
-    // here worth spoiling an hour of music for.
-    if (this.#costsPlayback()) {
-      this.#log.info('not warming a Bluetooth microphone — it would degrade playback')
-      return
-    }
-    this.#send('warm', deviceId)
-    this.#armWarmTimer()
+    // `release`, not `stop`. They are not the same thing at the far end:
+    // `stop` only stops *forwarding* frames, leaving the device open and the
+    // macOS recording indicator lit. Button-up should turn the microphone off.
+    this.#send('release', this.#deviceId)
   }
 
   release(): void {
-    this.#clearWarmTimer()
     this.#dictating = false
     if (this.#leases.size > 0) {
       this.#log.debug('release ignored — a meeting still holds the mic')
@@ -136,19 +105,12 @@ export class CaptureController implements AudioController {
     this.#deviceId = deviceId
     this.#log.info('microphone changed; re-opening the stream')
     this.#send('release', null)
-    // Re-open at the level the current holders need. Sending `warm` while a
-    // meeting is recording would drop its frames on the floor, and arming the
-    // idle timer would then close the stream out from under it.
-    if (this.streaming) {
-      this.#send('start', deviceId)
-      this.#clearWarmTimer()
-    } else {
-      // Through `warm` rather than sending it directly, so switching *to* a
-      // headset does not open its microphone only to release it a moment
-      // later — an open and close is a profile switch each way, which is a
-      // glitch in whatever the user is listening to for no gain at all.
-      this.warm(deviceId)
-    }
+    // Re-open at the level the current holders need: sending anything less
+    // while a meeting is recording would drop its frames on the floor.
+    // Only re-open if something is actually listening. With nothing holding
+    // the microphone there is nothing to re-open *for*: the next hotkey-down
+    // opens the new device itself.
+    if (this.streaming) this.#send('start', deviceId)
   }
 
   // -- Leases: long-lived consumers ----------------------------------------
@@ -161,7 +123,6 @@ export class CaptureController implements AudioController {
   acquire(owner: string): CaptureLease {
     const key = Symbol(owner)
     this.#leases.add(key)
-    this.#clearWarmTimer()
     this.#log.debug(`mic leased by ${owner} (${this.#leases.size} held)`)
     this.#send('start', this.#deviceId)
 
@@ -177,46 +138,16 @@ export class CaptureController implements AudioController {
         this.#leases.delete(key)
         this.#log.debug(`mic lease released by ${owner} (${this.#leases.size} held)`)
         if (this.streaming) return
-        this.#send('stop', this.#deviceId)
-        this.#armWarmTimer()
+        this.#send('release', this.#deviceId)
       },
     }
   }
 
   dispose(): void {
-    this.#clearWarmTimer()
     this.#leases.clear()
   }
 
-  #armWarmTimer(): void {
-    this.#clearWarmTimer()
-    if (AUDIO.warmIdleMs <= 0) return
-    // The trade the warm window makes — a held stream against a cold start —
-    // is a good one on a built-in microphone and a bad one on a headset,
-    // where the cost is not a lit indicator but a minute of degraded audio in
-    // the user's ears. Release now and pay the profile switch on the next
-    // press instead.
-    if (this.#costsPlayback()) {
-      this.#log.debug('releasing a Bluetooth microphone rather than holding it warm')
-      this.#send('release', this.#deviceId)
-      return
-    }
-    this.#warmTimer = setTimeout(() => {
-      this.#warmTimer = null
-      // Re-check: a lease taken while the timer was pending must win.
-      if (this.streaming) return
-      this.#log.debug('mic idle — releasing the stream')
-      this.#send('release', this.#deviceId)
-    }, AUDIO.warmIdleMs)
-    this.#warmTimer.unref?.()
-  }
-
-  #clearWarmTimer(): void {
-    if (this.#warmTimer) clearTimeout(this.#warmTimer)
-    this.#warmTimer = null
-  }
-
-  #send(action: 'warm' | 'start' | 'stop' | 'release', deviceId: string | null): void {
+  #send(action: 'start' | 'stop' | 'release', deviceId: string | null): void {
     const target = this.#target()
     if (!target) {
       this.#log.warn(`capture renderer is not available; dropped "${action}"`)

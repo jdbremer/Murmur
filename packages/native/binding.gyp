@@ -23,7 +23,6 @@
                 "$(SDKROOT)/System/Library/Frameworks/AppKit.framework",
                 "$(SDKROOT)/System/Library/Frameworks/ApplicationServices.framework",
                 "$(SDKROOT)/System/Library/Frameworks/Carbon.framework",
-                "$(SDKROOT)/System/Library/Frameworks/CoreAudio.framework",
                 "$(SDKROOT)/System/Library/Frameworks/CoreGraphics.framework",
                 "$(SDKROOT)/System/Library/Frameworks/Foundation.framework"
               ]

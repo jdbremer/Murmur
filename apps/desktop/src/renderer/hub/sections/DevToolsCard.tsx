@@ -161,12 +161,6 @@ export function DevToolsCard(): React.JSX.Element {
         </Button>
         <Button
           disabled={busy}
-          onClick={() => void run('Mic warm sent', () => window.murmur.debug.warmMic())}
-        >
-          Re-warm mic
-        </Button>
-        <Button
-          disabled={busy}
           variant="danger"
           onClick={() => void window.murmur.dictation.cancel()}
         >

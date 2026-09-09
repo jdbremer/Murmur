@@ -727,9 +727,6 @@ export function registerIpcHandlers(context: IpcContext): MainIpc {
         visibleOnAllWorkspaces: window.isVisibleOnAllWorkspaces(),
       }
     })
-    ipc.handle('debug.warmMic', () => {
-      context.audio.warm(settings.get().micDeviceId)
-    })
     ipc.handle('debug.injectPcm', ({ durationMs, amplitude, frequencyHz, samples }) => {
       const samplesPerFrame = Math.round((AUDIO.sampleRate * AUDIO.frameMs) / 1000)
       let produced = 0

@@ -249,7 +249,6 @@ export interface MurmurApi {
     /** Drives the real pipeline with a synthetic hotkey edge. */
     simulateHotkey(request: Req<'debug.simulateHotkey'>): Promise<void>
     /** Re-open the capture stream (warm) for Dev tools. */
-    warmMic(): Promise<void>
     /** Push synthetic PCM frames into the dictation loop (agent mic sim). */
     injectPcm(request?: Req<'debug.injectPcm'>): Promise<Res<'debug.injectPcm'>>
     /** Push synthetic PCM into a meeting's system-audio track. */

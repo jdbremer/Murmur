@@ -36,7 +36,6 @@
 // It cannot be compiled anywhere but macOS, and it is compiled on macOS CI.
 
 #import <AppKit/AppKit.h>
-#import <CoreAudio/CoreAudio.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <Foundation/Foundation.h>
@@ -47,7 +46,6 @@
 #include <chrono>
 #include <string>
 #include <thread>
-#include <vector>
 
 namespace {
 
@@ -1204,120 +1202,6 @@ void ModuleCleanup(void* /*arg*/) {
 }  // namespace
 
 
-// ---------------------------------------------------------------------------
-// Audio inputs (macOS)
-// ---------------------------------------------------------------------------
-
-/**
- * The audio input devices and how each one is attached.
- *
- * `transport` is the part that is not otherwise knowable. Chromium hands the
- * renderer a device id, a label and a group id and nothing about the wire, and
- * two of those three are empty until microphone permission is granted — so the
- * question "will opening this microphone spoil what the user is listening to?"
- * cannot be answered there at all.
- *
- * It has to be answered somewhere, because a Bluetooth headset cannot carry
- * high-quality playback and a microphone at the same time. Opening its mic
- * drops the link to a bidirectional voice profile, and on this machine that
- * halved AirPods Pro output from 48 kHz to 24 kHz for as long as the stream
- * was open — measured with an input-only stream, so it is the microphone
- * itself and not any echo-cancellation processing that does it.
- */
-static NSString* TransportName(AudioObjectPropertySelector selector, AudioDeviceID device) {
-  AudioObjectPropertyAddress address = {selector, kAudioObjectPropertyScopeGlobal,
-                                        kAudioObjectPropertyElementMain};
-  UInt32 transport = 0;
-  UInt32 size = sizeof(transport);
-  if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, &transport) != noErr) {
-    return @"unknown";
-  }
-  switch (transport) {
-    case kAudioDeviceTransportTypeBuiltIn: return @"builtIn";
-    case kAudioDeviceTransportTypeBluetooth: return @"bluetooth";
-    case kAudioDeviceTransportTypeBluetoothLE: return @"bluetooth";
-    case kAudioDeviceTransportTypeUSB: return @"usb";
-    case kAudioDeviceTransportTypeVirtual: return @"virtual";
-    case kAudioDeviceTransportTypeAggregate: return @"aggregate";
-    case kAudioDeviceTransportTypeContinuityCaptureWired:
-    case kAudioDeviceTransportTypeContinuityCaptureWireless: return @"continuity";
-    default: return @"other";
-  }
-}
-
-static bool HasInputChannels(AudioDeviceID device) {
-  AudioObjectPropertyAddress address = {kAudioDevicePropertyStreamConfiguration,
-                                        kAudioObjectPropertyScopeInput,
-                                        kAudioObjectPropertyElementMain};
-  UInt32 size = 0;
-  if (AudioObjectGetPropertyDataSize(device, &address, 0, nullptr, &size) != noErr || size == 0) {
-    return false;
-  }
-  std::vector<uint8_t> storage(size);
-  auto* list = reinterpret_cast<AudioBufferList*>(storage.data());
-  if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, list) != noErr) return false;
-  for (UInt32 i = 0; i < list->mNumberBuffers; ++i) {
-    if (list->mBuffers[i].mNumberChannels > 0) return true;
-  }
-  return false;
-}
-
-static NSString* DeviceString(AudioDeviceID device, AudioObjectPropertySelector selector) {
-  AudioObjectPropertyAddress address = {selector, kAudioObjectPropertyScopeGlobal,
-                                        kAudioObjectPropertyElementMain};
-  CFStringRef value = nullptr;
-  UInt32 size = sizeof(value);
-  if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, &value) != noErr ||
-      value == nullptr) {
-    return @"";
-  }
-  NSString* result = (__bridge_transfer NSString*)value;
-  return result ?: @"";
-}
-
-Napi::Value AudioInputs(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
-  Napi::Array result = Napi::Array::New(env);
-
-  AudioObjectPropertyAddress defaultAddress = {kAudioHardwarePropertyDefaultInputDevice,
-                                               kAudioObjectPropertyScopeGlobal,
-                                               kAudioObjectPropertyElementMain};
-  AudioDeviceID defaultDevice = kAudioObjectUnknown;
-  UInt32 defaultSize = sizeof(defaultDevice);
-  AudioObjectGetPropertyData(kAudioObjectSystemObject, &defaultAddress, 0, nullptr, &defaultSize,
-                             &defaultDevice);
-
-  AudioObjectPropertyAddress listAddress = {kAudioHardwarePropertyDevices,
-                                            kAudioObjectPropertyScopeGlobal,
-                                            kAudioObjectPropertyElementMain};
-  UInt32 size = 0;
-  if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &listAddress, 0, nullptr, &size) !=
-      noErr) {
-    return result;
-  }
-  std::vector<AudioDeviceID> devices(size / sizeof(AudioDeviceID));
-  if (devices.empty()) return result;
-  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &listAddress, 0, nullptr, &size,
-                                 devices.data()) != noErr) {
-    return result;
-  }
-
-  uint32_t index = 0;
-  for (AudioDeviceID device : devices) {
-    if (!HasInputChannels(device)) continue;
-    Napi::Object entry = Napi::Object::New(env);
-    entry.Set("uid", Napi::String::New(
-                         env, DeviceString(device, kAudioDevicePropertyDeviceUID).UTF8String));
-    entry.Set("name", Napi::String::New(
-                          env, DeviceString(device, kAudioObjectPropertyName).UTF8String));
-    entry.Set("transport",
-              Napi::String::New(
-                  env, TransportName(kAudioDevicePropertyTransportType, device).UTF8String));
-    entry.Set("isDefault", Napi::Boolean::New(env, device == defaultDevice));
-    result.Set(index++, entry);
-  }
-  return result;
-}
 
 static Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("isAvailable", Napi::Function::New(env, IsAvailable));
@@ -1334,7 +1218,6 @@ static Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("getWindowTitle", Napi::Function::New(env, GetWindowTitle));
 
   exports.Set("isSecureInputActive", Napi::Function::New(env, IsSecureInputActive));
-  exports.Set("audioInputs", Napi::Function::New(env, AudioInputs));
   exports.Set("getFrontmostApp", Napi::Function::New(env, GetFrontmostApp));
   exports.Set("readFocusedEditorText", Napi::Function::New(env, ReadFocusedEditorText));
 

@@ -52,22 +52,6 @@ export interface NativePermissions {
   openSettings(kind: PermissionKind): void
 }
 
-/**
- * An audio input device and how it is attached.
- *
- * `transport` is the field that cannot be obtained any other way: Chromium
- * gives the renderer an id, a label and a group id, two of which are empty
- * before microphone permission is granted, and none of which say whether the
- * device is on a radio link.
- */
-export interface AudioInputDevice {
-  uid: string
-  name: string
-  transport:
-    'builtIn' | 'bluetooth' | 'usb' | 'virtual' | 'aggregate' | 'continuity' | 'other' | 'unknown'
-  isDefault: boolean
-}
-
 export interface MurmurNative {
   /** `false` when this is the stub — every call below is then a no-op. */
   readonly available: boolean
@@ -98,8 +82,6 @@ export interface MurmurNative {
   getWindowTitle?(pid: number): { ok: boolean; title?: string; error?: string }
   getFrontmostApp(): FrontmostApp | null
   isSecureInputActive(): boolean
-  /** Input devices with their transport. Empty on platforms without it. */
-  audioInputs(): AudioInputDevice[]
   /** Windows UIPI: frontmost app elevated while Murmur is not. */
   isForegroundElevated?(): boolean
   readonly permissions: NativePermissions

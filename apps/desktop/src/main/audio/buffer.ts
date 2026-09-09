@@ -88,11 +88,15 @@ export class UtteranceBuffer {
 /**
  * A fixed-length rolling pre-buffer (PLAN §5).
  *
- * The mic is kept warm between utterances, so by the time a hotkey-down
- * arrives the first ~300 ms of "silence" already contains the speaker drawing
- * breath and, often, the first phoneme. Keeping that window and prepending it
- * to the utterance is what stops "send it Tuesday" arriving as "end it
+ * Frames arriving before the hotkey-down are kept and prepended to the
+ * utterance, which is what stops "send it Tuesday" arriving as "end it
  * Tuesday".
+ *
+ * It has less to work with than it once did. The microphone used to stay open
+ * for a minute between utterances, so this window was already full of the
+ * speaker drawing breath by the time they pressed anything; now the device
+ * opens on button-down and the first frames are however much of that window
+ * the device managed to fill.
  */
 export class PreRollBuffer {
   readonly #frames: Float32Array[] = []

@@ -1,14 +1,20 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import { CaptureController } from '../src/main/audio/controller'
-import { AUDIO } from '../src/main/config'
 import { createNullLogger } from '../src/main/logging'
 
 /**
- * Two consumers now want the microphone: dictation, for a few seconds, and a
- * meeting recording, for an hour. The bugs these tests pin are all the same
- * shape — the long-lived holder losing the stream to something the short-lived
- * one did, silently, with no error anywhere.
+ * Who holds the microphone, and when it actually turns off.
+ *
+ * Two consumers want it: dictation, for a few seconds, and a meeting
+ * recording, for an hour. The bugs worth pinning are all the same shape — the
+ * long-lived holder losing the device to something the short-lived one did,
+ * silently, with no error anywhere.
+ *
+ * The other half is that `stop` and `release` are not the same thing at the
+ * far end. `stop` only stops *forwarding* frames; the device stays open and
+ * the macOS recording indicator stays lit. Only `release` turns the microphone
+ * off, which is what button-up is supposed to do.
  */
 
 interface Sent {
@@ -16,16 +22,7 @@ interface Sent {
   deviceId: string | null
 }
 
-/**
- * `transportOf` is always injected, never left to the default.
- *
- * The default asks CoreAudio what is really plugged in, and the warm window is
- * now skipped for a Bluetooth microphone — so leaving it out makes every timing
- * assertion below depend on whether whoever runs the suite is wearing
- * headphones. It passed in CI, where the native module is a stub, and failed on
- * the machine this was written on.
- */
-function build(transport = 'builtIn'): { controller: CaptureController; sent: Sent[] } {
+function build(): { controller: CaptureController; sent: Sent[] } {
   const sent: Sent[] = []
   const controller = new CaptureController({
     ipc: {
@@ -34,18 +31,47 @@ function build(transport = 'builtIn'): { controller: CaptureController; sent: Se
       },
     } as never,
     target: () => ({}) as never,
-    transportOf: () => transport as never,
     log: createNullLogger(),
   })
   return { controller, sent }
 }
 
 const last = (sent: Sent[]): string | undefined => sent.at(-1)?.action
+const actions = (sent: Sent[]): string[] => sent.map((entry) => entry.action)
+
+describe('the microphone turns off on button-up', () => {
+  it('releases the device when dictation stops', () => {
+    // Not `stop`: that leaves the device open and the indicator lit. There is
+    // no warm window any more, so this is the whole of the teardown.
+    const { controller, sent } = build()
+    controller.start(null)
+    expect(last(sent)).toBe('start')
+
+    controller.stop()
+    expect(last(sent)).toBe('release')
+    expect(controller.streaming).toBe(false)
+  })
+
+  it('does not open the microphone before anyone asks to dictate', () => {
+    // Nothing warms it at launch. A stream open with no one speaking is a lit
+    // recording indicator that means nothing, and on a Bluetooth headset it is
+    // also playback stuck in a voice profile.
+    const { controller, sent } = build()
+    expect(sent).toHaveLength(0)
+    expect(controller.streaming).toBe(false)
+  })
+
+  it('stops being a no-op only once, however many times it is called', () => {
+    const { controller, sent } = build()
+    controller.start(null)
+    controller.stop()
+    const count = sent.length
+    controller.stop()
+    expect(sent).toHaveLength(count)
+  })
+})
 
 describe('CaptureController leases', () => {
-  beforeEach(() => vi.useFakeTimers())
-  afterEach(() => vi.useRealTimers())
-
   it('opens the stream when a lease is taken', () => {
     const { controller, sent } = build()
     controller.acquire('meeting')
@@ -60,66 +86,54 @@ describe('CaptureController leases', () => {
 
     a.release()
     expect(controller.streaming).toBe(true)
-    expect(last(sent)).not.toBe('stop')
+    expect(last(sent)).not.toBe('release')
   })
 
-  it('only arms the idle timer once the last lease goes', () => {
+  it('closes the device once the last lease goes', () => {
     const { controller, sent } = build()
     const lease = controller.acquire('meeting')
     lease.release()
-    expect(last(sent)).toBe('stop')
-
-    vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
     expect(last(sent)).toBe('release')
+    expect(controller.streaming).toBe(false)
   })
 
   it('never releases the stream out from under a live meeting', () => {
     // The dictation path calls stop() and release() freely. Neither may end a
-    // recording that another consumer is still holding.
+    // recording that another consumer is still holding — and now that stop()
+    // releases rather than parking the stream, this matters more than it did.
     const { controller, sent } = build()
     controller.acquire('meeting')
+    sent.length = 0
 
     controller.start(null)
     controller.stop()
     controller.release()
 
-    vi.advanceTimersByTime(AUDIO.warmIdleMs * 2)
-    expect(sent.some((entry) => entry.action === 'release')).toBe(false)
+    expect(actions(sent)).not.toContain('release')
     expect(controller.streaming).toBe(true)
   })
 
-  it('re-opens on start, not warm, when the mic changes mid-meeting', () => {
-    // The original bug: setDevice sent release+warm, and warm armed the
-    // five-minute idle timer. Changing microphone five minutes into a
-    // forty-minute call would have ended the recording with no error at all.
+  it('re-opens on start when the mic changes mid-meeting', () => {
+    // The original bug: setDevice sent release+warm, and warm armed the idle
+    // timer. Changing microphone five minutes into a forty-minute call would
+    // have ended the recording with no error at all.
     const { controller, sent } = build()
     controller.acquire('meeting')
     sent.length = 0
 
     controller.setDevice('another-mic')
 
-    expect(sent.map((entry) => entry.action)).toEqual(['release', 'start'])
-    vi.advanceTimersByTime(AUDIO.warmIdleMs * 2)
-    expect(
-      sent.some((entry) => entry.action === 'release' && entry.deviceId === 'another-mic'),
-    ).toBe(false)
+    expect(actions(sent)).toEqual(['release', 'start'])
     expect(controller.streaming).toBe(true)
   })
 
-  it('still warms when the mic changes with nothing holding it', () => {
+  it('leaves the device closed when the mic changes with nothing holding it', () => {
+    // Nothing is listening, so there is nothing to re-open for: the next
+    // hotkey-down opens the new device itself.
     const { controller, sent } = build()
     controller.setDevice('another-mic')
-    expect(sent.map((entry) => entry.action)).toEqual(['release', 'warm'])
-  })
-
-  it('a lease taken while the idle timer is pending wins', () => {
-    const { controller, sent } = build()
-    controller.warm(null)
-    controller.acquire('meeting')
-
-    vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
-    expect(sent.some((entry) => entry.action === 'release')).toBe(false)
-    expect(controller.streaming).toBe(true)
+    expect(actions(sent)).toEqual(['release'])
+    expect(controller.streaming).toBe(false)
   })
 
   it('releasing the same lease twice is harmless', () => {
@@ -128,91 +142,5 @@ describe('CaptureController leases', () => {
     lease.release()
     lease.release()
     expect(controller.streaming).toBe(false)
-  })
-
-  it('dictation still behaves normally when no meeting is running', () => {
-    const { controller, sent } = build()
-    controller.start(null)
-    expect(last(sent)).toBe('start')
-    controller.stop()
-    expect(last(sent)).toBe('stop')
-
-    vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
-    expect(last(sent)).toBe('release')
-  })
-})
-
-describe('a microphone that costs playback to hold', () => {
-  beforeEach(() => vi.useFakeTimers())
-  afterEach(() => vi.useRealTimers())
-
-  it('releases a Bluetooth mic instead of holding it warm', () => {
-    // The warm window trades a held stream for a faster next press. On a
-    // headset the stream is not free: the link cannot carry playback and a
-    // microphone at once, so holding it means a minute of degraded audio in
-    // the user's ears after every utterance.
-    const { controller, sent } = build('bluetooth')
-    controller.start('airpods')
-    controller.stop()
-    expect(last(sent)).toBe('release')
-
-    // And nothing is left armed to fire later.
-    const count = sent.length
-    vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
-    expect(sent).toHaveLength(count)
-  })
-
-  it('still holds a built-in mic warm', () => {
-    const { controller, sent } = build('builtIn')
-    controller.start('built-in')
-    controller.stop()
-    expect(last(sent)).toBe('stop')
-    vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
-    expect(last(sent)).toBe('release')
-  })
-
-  it('does not warm a Bluetooth mic at startup', () => {
-    // Warming opens the microphone, which is what drops the headset out of
-    // high-quality playback. Nobody has asked to dictate yet.
-    const { controller, sent } = build('bluetooth')
-    controller.warm('airpods')
-    expect(sent).toHaveLength(0)
-  })
-
-  it('warms anything else at startup, as before', () => {
-    const { controller, sent } = build('usb')
-    controller.warm('podcast-mic')
-    expect(last(sent)).toBe('warm')
-  })
-
-  it('changes nothing when the transport cannot be identified', () => {
-    // An explicitly chosen device that cannot be matched back to CoreAudio
-    // reports `unknown`, and a guess either way is worse than the status quo.
-    const { controller, sent } = build('unknown')
-    controller.start('mystery')
-    controller.stop()
-    expect(last(sent)).toBe('stop')
-    vi.advanceTimersByTime(AUDIO.warmIdleMs + 10)
-    expect(last(sent)).toBe('release')
-  })
-
-  it('does not open a headset mic just to close it when switching to one', () => {
-    // `setDevice` re-opens at whatever level the current holders need. With
-    // nothing holding, that is a warm — and warming a headset opens the mic,
-    // which is the profile switch this whole change exists to avoid.
-    const { controller, sent } = build('bluetooth')
-    controller.setDevice('airpods')
-    expect(sent.map((s) => s.action)).toEqual(['release'])
-  })
-
-  it('keeps the mic while a meeting holds a lease, whatever the transport', () => {
-    // The lease rule outranks this: a headset mid-meeting must not be released
-    // because dictation finished.
-    const { controller, sent } = build('bluetooth')
-    const lease = controller.acquire('meeting')
-    controller.start('airpods')
-    controller.stop()
-    expect(last(sent)).not.toBe('release')
-    lease.release()
   })
 })

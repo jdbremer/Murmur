@@ -13,7 +13,6 @@ import {
 } from '@murmur/shared'
 
 import { CaptureController } from './audio/controller'
-import { AUDIO } from './config'
 import { EscapeCancel } from './dictation/escape'
 import { HotkeyBridge } from './dictation/hotkey'
 import { TextInjector } from './dictation/injector'
@@ -835,10 +834,6 @@ async function bootstrap(): Promise<void> {
   // Clear any stuck Space latch from a previous crash / bad chord session.
   hotkeys.releaseLatch()
   await engines.apply(settings.get())
-
-  // Warm the mic so the first dictation does not pay `getUserMedia`'s
-  // cold-start cost; it is released again after AUDIO.warmIdleMs (PLAN §5).
-  if (AUDIO.warmIdleMs > 0) audio.warm(settings.get().micDeviceId)
 
   windows.showHub()
 

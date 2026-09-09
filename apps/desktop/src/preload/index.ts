@@ -185,7 +185,6 @@ const api: MurmurApi = {
   debug: {
     simulateDictation: () => ipc.invoke('debug.simulateDictation'),
     simulateHotkey: (request) => ipc.invoke('debug.simulateHotkey', request),
-    warmMic: () => ipc.invoke('debug.warmMic'),
     injectPcm: (request) => ipc.invoke('debug.injectPcm', request ?? {}),
     injectSystemPcm: (request) => ipc.invoke('debug.injectSystemPcm', request ?? {}),
     pushUpdateState: (state) => ipc.invoke('debug.pushUpdateState', state),

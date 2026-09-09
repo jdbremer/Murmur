@@ -546,7 +546,6 @@ export const invokeContract = {
    * Re-issue `audio.command` warm so Dev tools can re-open the mic after a
    * permission denial or device change without restarting the app.
    */
-  'debug.warmMic': { request: z.void(), response: z.void() },
   /**
    * Agent / Dev: push synthetic 16 kHz mono PCM into the orchestrator as if the
    * capture worklet had produced it. Used for unattended mic simulation without

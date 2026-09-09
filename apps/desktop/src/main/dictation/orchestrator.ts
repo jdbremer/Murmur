@@ -155,10 +155,8 @@ export interface OrchestratorSettings {
 export interface AudioController {
   /** Open the mic and begin streaming frames. */
   start(deviceId: string | null): void
-  /** Stop streaming; the stream stays warm. */
+  /** Stop streaming and close the device. */
   stop(): void
-  /** Keep the stream open but drop frames (PLAN §5 pre-roll). */
-  warm(deviceId: string | null): void
   /** Close the stream entirely. */
   release(): void
 }

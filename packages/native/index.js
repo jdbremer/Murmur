@@ -49,9 +49,6 @@ function createStub(reason) {
     isSecureInputActive() {
       return false
     },
-    audioInputs() {
-      return []
-    },
     isForegroundElevated() {
       return false
     },
@@ -95,7 +92,6 @@ function fromBinding(binding) {
     getWindowTitle: adopt(binding, stub, 'getWindowTitle'),
     getFrontmostApp: adopt(binding, stub, 'getFrontmostApp'),
     isSecureInputActive: adopt(binding, stub, 'isSecureInputActive'),
-    audioInputs: adopt(binding, stub, 'audioInputs'),
     isForegroundElevated: adopt(binding, stub, 'isForegroundElevated'),
     permissions: {
       check: adopt(bindingPermissions, stub.permissions, 'check'),
