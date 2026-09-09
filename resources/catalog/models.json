@@ -406,7 +406,7 @@
           "filename": "gemma-4-E2B_q4_0-it.gguf"
         }
       ],
-      "notes": "Google's own quantisation-aware-trained GGUF. Unlike the Gemma 3 QAT repo, this one serves without a Hugging Face token, so it is pinned first-party rather than to a community re-package. The repo's mmproj file is the vision projector and is deliberately not downloaded \u2014 polishing is text-only, and it would add ~1 GB for nothing."
+      "notes": "Google's own quantisation-aware-trained GGUF. Unlike the Gemma 3 QAT repo, this one serves without a Hugging Face token, so it is pinned first-party rather than to a community re-package. The repo's mmproj file is the vision projector and is deliberately not downloaded \u2014 polishing is text-only, and it would add ~1 GB for nothing. Measured with scripts/polish-eval over 74 utterances from one real archive, two runs each: 74/74 both times, against 73-74 for Granite 4.1 3B Instruct and 74/74 for Gemma 3 4B on the same set \u2014 and the quickest of the three, at a median 483 ms against 595 and 625. The largest file of the three at 3.1 GB, which is where that speed is paid for."
     },
     {
       "id": "gemma-4-e4b-it-qat-q4_0",
