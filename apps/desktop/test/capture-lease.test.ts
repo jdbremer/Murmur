@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { CaptureController } from '../src/main/audio/controller'
 import { createNullLogger } from '../src/main/logging'
@@ -20,6 +20,7 @@ import { createNullLogger } from '../src/main/logging'
 interface Sent {
   action: string
   deviceId: string | null
+  requestId?: number
 }
 
 function build(): { controller: CaptureController; sent: Sent[] } {
@@ -40,6 +41,49 @@ const last = (sent: Sent[]): string | undefined => sent.at(-1)?.action
 const actions = (sent: Sent[]): string[] => sent.map((entry) => entry.action)
 
 describe('the microphone turns off on button-up', () => {
+  it('waits for its own flush acknowledgment before closing the microphone', async () => {
+    const { controller, sent } = build()
+    controller.start(null)
+    const finished = controller.finish()
+    expect(controller.finish()).toBe(finished)
+    expect(last(sent)).toBe('flush')
+    const id = sent.at(-1)!.requestId!
+    controller.flushed(id + 1)
+    expect(controller.streaming).toBe(true)
+    controller.flushed(id)
+    await finished
+    expect(controller.streaming).toBe(false)
+    expect(last(sent)).toBe('release')
+  })
+
+  it('bounds an unanswered flush and leaves a meeting recording', async () => {
+    vi.useFakeTimers()
+    try {
+      const { controller, sent } = build()
+      controller.acquire('meeting')
+      controller.start(null)
+      const finished = controller.finish()
+      await vi.advanceTimersByTimeAsync(251)
+      await finished
+      expect(controller.streaming).toBe(true)
+      expect(last(sent)).toBe('flush')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not let a late acknowledgment stop a new recording', async () => {
+    const { controller, sent } = build()
+    controller.start(null)
+    const finished = controller.finish()
+    const id = sent.at(-1)!.requestId!
+    controller.stop()
+    await finished
+    controller.start(null)
+    controller.flushed(id)
+    expect(controller.streaming).toBe(true)
+    controller.stop()
+  })
   it('releases the device when dictation stops', () => {
     // Not `stop`: that leaves the device open and the indicator lit. There is
     // no warm window any more, so this is the whole of the teardown.

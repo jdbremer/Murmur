@@ -541,6 +541,7 @@ export function registerIpcHandlers(context: IpcContext): MainIpc {
   ipc.receive('audio.frame', (frame) => {
     context.frames.publish(framePcm(frame.pcm, frame.sampleCount))
   })
+  ipc.receive('audio.flushed', ({ requestId }) => context.audio.flushed(requestId))
   // Windows loopback: the far side of a call, from the same hidden window.
   // Deliberately not fanned out to the frame bus — this is not the microphone,
   // and the dictation loop must never see it.
@@ -565,6 +566,7 @@ export function registerIpcHandlers(context: IpcContext): MainIpc {
       ipc.broadcast(windows.uiWebContents(), 'audio.captureChanged', status)
     }
     if (status.status === 'error') orchestrator.reportAudioError(status.message)
+    if (status.status === 'ready') orchestrator.reportAudioReady()
   })
   ipc.handle('audio.captureStatus', () => captureStatus)
   // The capture renderer meters at ~30 Hz; main is only the relay to the Bar,

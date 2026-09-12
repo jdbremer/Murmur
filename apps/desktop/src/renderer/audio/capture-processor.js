@@ -61,7 +61,15 @@ class CaptureProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (event) => {
       const message = event.data
       if (!message) return
-      if (message.type === 'streaming') {
+      if (message.type === 'flush') {
+        if (this.filled > 0) {
+          const out = this.frame.slice(0, this.filled)
+          this.port.postMessage({ type: 'frame', pcm: out.buffer }, [out.buffer])
+          this.filled = 0
+        }
+        // Same port as frames: main receives the partial frame before this acknowledgment.
+        this.port.postMessage({ type: 'flushed', requestId: message.requestId })
+      } else if (message.type === 'streaming') {
         this.streaming = message.value === true
         // Drop whatever was half-collected so a resumed stream does not splice
         // a stale fragment onto the front of the new utterance.

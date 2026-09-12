@@ -874,6 +874,7 @@ export type EventChannel = keyof EventContract
 export const messageContract = {
   /** 16 kHz mono Float32 PCM chunks from the hidden capture renderer (PLAN §5). */
   'audio.frame': AudioFrameSchema,
+  'audio.flushed': z.object({ requestId: z.number().int().nonnegative() }),
   /**
    * Windows loopback system audio for meeting capture (PLAN §18.2). Its own
    * channel rather than a flag on `audio.frame`, so the dictation path's

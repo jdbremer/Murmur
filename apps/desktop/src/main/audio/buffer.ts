@@ -68,13 +68,24 @@ export class UtteranceBuffer {
 
   /** Concatenate everything into one buffer and empty this one. */
   drain(): Float32Array {
-    const out = new Float32Array(this.#sampleCount)
-    let offset = 0
-    for (const frame of this.#frames) {
-      out.set(frame, offset)
-      offset += frame.length
-    }
+    const out = this.snapshot()
     this.clear()
+    return out
+  }
+
+  /** Copy only a requested window for inference while capture keeps appending. */
+  snapshot(start = 0, end = this.#sampleCount): Float32Array {
+    start = Math.max(0, Math.min(start, this.#sampleCount))
+    end = Math.max(start, Math.min(end, this.#sampleCount))
+    const out = new Float32Array(end - start)
+    let at = 0
+    for (const frame of this.#frames) {
+      const from = Math.max(0, start - at)
+      const to = Math.min(frame.length, end - at)
+      if (to > from) out.set(frame.subarray(from, to), Math.max(0, at - start))
+      at += frame.length
+      if (at >= end) break
+    }
     return out
   }
 

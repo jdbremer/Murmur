@@ -105,6 +105,7 @@ function toRecord(row: DictationRow): DictationRecord {
     sttModelId: row.stt_model,
     polishModelId: row.polish_model,
     timings: {
+      ...parsedTimings,
       sttMs: parsedTimings.sttMs ?? 0,
       polishMs: parsedTimings.polishMs ?? 0,
       totalMs: parsedTimings.totalMs ?? 0,

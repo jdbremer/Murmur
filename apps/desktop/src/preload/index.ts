@@ -76,6 +76,7 @@ const api: MurmurApi = {
 
   audio: {
     sendFrame: (frame) => ipc.send('audio.frame', frame),
+    reportFlushed: (message) => ipc.send('audio.flushed', message),
     sendSystemFrame: (frame) => ipc.send('audio.systemFrame', frame),
     reportStatus: (status) => ipc.send('audio.status', status),
     reportLevel: (level) => ipc.send('audio.meter', level),

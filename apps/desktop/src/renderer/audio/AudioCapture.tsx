@@ -34,6 +34,7 @@ export function AudioCapture(): React.JSX.Element {
 
   useEffect(() => {
     const capture = new MicrophoneCapture({
+      onFlushed: (requestId) => window.murmur.audio.reportFlushed({ requestId }),
       onFrame: (pcm, sampleCount) => {
         window.murmur.audio.sendFrame({ pcm, sampleCount, sampleRate: 16_000, ts: Date.now() })
         frameCount.current += 1

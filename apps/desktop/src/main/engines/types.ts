@@ -1,4 +1,9 @@
-import type { EngineStatus, ModelEngine, Transcript } from '@murmur/shared'
+import type { EngineStatus, InferenceMetrics, ModelEngine, Transcript } from '@murmur/shared'
+
+export type InferenceObserver = (
+  event: 'queued' | 'started' | 'ready' | 'firstToken' | 'completed' | 'failed' | 'cancelled',
+  metrics?: InferenceMetrics,
+) => void
 
 /**
  * The engine seams (PLAN §6.1, §7.1).
@@ -67,6 +72,9 @@ export interface PolishRequest {
   userText: string
   maxTokens: number
   signal?: AbortSignal
+  onTiming?: InferenceObserver
+  /** Local speculative work may be preempted by final dictation. */
+  speculative?: boolean
 }
 
 export interface PolishResult {
@@ -74,6 +82,7 @@ export interface PolishResult {
   durationMs: number
   /** True when the model hit its output cap and the text is incomplete. */
   truncated?: boolean
+  metrics?: InferenceMetrics
 }
 
 export interface PolishEngine {
@@ -84,6 +93,10 @@ export interface PolishEngine {
   status(): EngineStatus
   onStatusChange(listener: StatusListener): () => void
   dispose(): Promise<void>
+  /** Local-only prompt preparation; never forwards speculative requests externally. */
+  prepare?(request: PolishRequest): Promise<void>
+  /** Prevent idle unloading while the user is recording. Release is idempotent. */
+  hold?(): () => void
   /**
    * Multi-turn streaming chat over the same endpoint, for Ask (PLAN §2.2.9).
    *

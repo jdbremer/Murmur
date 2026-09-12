@@ -102,6 +102,7 @@ export interface MurmurApi {
   readonly audio: {
     /** Capture renderer only: one ~100 ms chunk of 16 kHz mono Float32 PCM. */
     sendFrame(frame: Msg<'audio.frame'>): void
+    reportFlushed(message: Msg<'audio.flushed'>): void
     /** Capture renderer only: the Windows loopback stream, when running. */
     sendSystemFrame(frame: Msg<'audio.systemFrame'>): void
     /** Capture renderer only. */

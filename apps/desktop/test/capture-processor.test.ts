@@ -21,6 +21,7 @@ interface PortMessage {
   value?: boolean
   rms?: number
   peak?: number
+  requestId?: number
 }
 
 interface FakePort {
@@ -104,6 +105,18 @@ function framesFrom(port: FakePort): Float32Array[] {
 }
 
 describe('capture worklet registration', () => {
+  it('flushes a partial frame before acknowledging, without duplicating meeting audio', () => {
+    const processor = createProcessor(16_000)
+    feed(processor, new Float32Array(800).fill(0.25))
+    processor.port.onmessage?.({ data: { type: 'flush', requestId: 7 } })
+    const sent = processor.port.sent.filter((m) => m.type === 'frame' || m.type === 'flushed')
+    expect(sent.map((m) => m.type)).toEqual(['frame', 'flushed'])
+    expect(sent[0]?.pcm?.byteLength).toBe(800 * 4)
+    expect(sent[1]?.requestId).toBe(7)
+    feed(processor, new Float32Array(1600).fill(0.5))
+    expect(framesFrom(processor.port).map((f) => f.length)).toEqual([800, 1600])
+    expect(framesFrom(processor.port)[1]?.[0]).toBe(0.5)
+  })
   it('registers under the name the page constructs', () => {
     expect(registeredName).toBe('capture-processor')
   })

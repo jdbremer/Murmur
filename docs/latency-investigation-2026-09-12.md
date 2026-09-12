@@ -1,0 +1,92 @@
+# Dictation latency investigation — September 12, 2026
+
+The strongest first improvement is to load the polishing model and prepare its prompt cache at hotkey-down, while the user speaks. In a local experiment, a cold Granite request required 2.63 seconds of server startup plus 2.53 seconds to polish a short sentence. After preparing the model and prompt first, that sentence took 0.45 seconds. Moving preparation into recording could remove about 4.7 seconds from the wait after release when the recording lasts long enough. The implementation and integrated measurements are recorded below.
+
+Source reviewed: `29d383d`. Installed application: Murmur 0.6.9. Machine: Apple M4, 16 GiB RAM, macOS 27.0 build 26A428. Selected models: Whisper large-v3-turbo Q5_0 and Granite 4.1 3B Q4_K_M; polishing level Rewrite, English, local endpoint. The initial investigation changed no application settings. The follow-up implements the improvements in this checkout.
+
+**Baseline pipeline at `29d383d`.** The [orchestrator](/Users/jaybremer/Documents/git/Murmur/apps/desktop/src/main/dictation/orchestrator.ts:458) accumulates audio until release, trims silence, transcribes the entire recording, applies dictionary replacements, awaits a complete polish response, applies snippet/cursor formatting, then posts paste. Its STT interface has no streaming session or partial-result method. File and meeting segmentation exist, but dictation does not use them.
+
+The polish model [unloads after ten idle minutes](/Users/jaybremer/Documents/git/Murmur/apps/desktop/src/main/config.ts:158). Its [reload happens inside the polish call](/Users/jaybremer/Documents/git/Murmur/apps/desktop/src/main/engines/polish/llama-cpp.ts:106), after STT has finished. That puts model loading and the first prompt evaluation directly in the user's waiting time.
+
+**Observed history.** Read-only aggregation of the 23 retained dictations using the current Granite model, September 11–12:
+
+| Recorded metric                                   | Median | 95th percentile |
+| ------------------------------------------------- | -----: | --------------: |
+| STT engine time                                   | 1.68 s |         10.46 s |
+| Polish engine time                                | 2.78 s |          6.51 s |
+| Total elapsed minus captured audio duration       | 6.08 s |         22.20 s |
+| Remainder after subtracting audio, STT and polish | 1.24 s |          6.24 s |
+
+Percentiles use nearest rank; this is a small retained sample of completed dictations, not a controlled benchmark or a count of failed attempts. Individual stage percentiles do not add up to the total percentile.
+
+The last two rows are proxies, **not exact release-to-paste measurements**. `totalMs` starts at dictation begin; `durationMs` counts captured samples. Microphone startup, frame delivery, any pre-roll, queueing, reloads and insertion affect their difference. In particular, the polish timer starts _after_ acquiring the priority gate and reloading the model, so it excludes both waits. Failed polishing can also leave `polishMs` at zero. The application reports paste-event submission, without observing when the destination actually displays the text. The remaining delays cannot all be attributed to reload from existing records.
+
+**Controlled local measurements.** Ran isolated loopback servers using the installed binaries and model files. Built requests with the repository's actual prompt builder, Rewrite/work/casual profile, English, empty dictionary, temperature 0.2, top-p 0.9 and seed 42. Used three synthetic passages of 65, 195 and 491 characters; private dictation text was not used as inference input. Baseline and phrase-reuse experiments each made ten requests: one initial cold short request followed by three alternating short/medium/long cycles.
+
+| Warm polish, median of three requests per passage | Existing settings | Phrase reuse | Reduction |
+| ------------------------------------------------- | ----------------: | -----------: | --------: |
+| Short                                             |            457 ms |       388 ms |       15% |
+| Medium                                            |          1,104 ms |       884 ms |       20% |
+| Long                                              |          2,913 ms |     2,391 ms |       18% |
+
+Phrase reuse is llama.cpp's n-gram speculative decoding, tested with `--spec-type ngram-simple --spec-ngram-simple-size-n 3 --spec-ngram-simple-size-m 16`. It proposes sequences already present in the input for the model to check together. All ten paired outputs were identical; all twenty passed Murmur's existing polish guard. Three distinct passages are insufficient to establish general quality or speed. These sequential runs were not a randomized thermal/power study, and these flags must be checked against each shipped server version before adoption. See the [upstream server options](/Users/jaybremer/Documents/git/Murmur/.agent/latency-2026-09-12/llama-help.txt) captured from the installed binary and the [official server documentation](https://github.com/ggml-org/llama.cpp/blob/b10276/tools/server/README.md).
+
+The baseline first request evaluated 825 prompt tokens in 2.16 seconds. Subsequent requests reused 803 tokens. A separate warm-up experiment loaded the server in 2.61 seconds, evaluated the same profile/examples with an empty transcript and a one-token cap in 2.18 seconds, then polished the short sentence in 448 ms with 802 cached tokens. The warm-up output was discarded. This proves that prompt preparation can be moved earlier without needing the final transcript; it does not prove the integrated hotkey path yet.
+
+Prompt caching is already working. Adding `cache_prompt: true` alone is unlikely to help: it defaults to true on the tested server. `--keep -1` concerns retaining prompt tokens during context overflow; it is not the switch for cross-request cache reuse. See [llama.cpp's cache and context-retention documentation](https://github.com/ggml-org/llama.cpp/blob/b10276/tools/server/README.md). Application category, dictionary and custom instructions appear before the examples in [prompt construction](/Users/jaybremer/Documents/git/Murmur/apps/desktop/src/main/engines/polish/prompt.ts:290), so changes there invalidate part of the shared prefix. Ask also shares the server. Cache preparation needs to use the actual dictation profile and coordinate ownership of that slot.
+
+Six separate Whisper requests used locally generated speech, with the production server arguments and request fields. The 3.62, 9.94 and 25.30 second recordings took 1.13, 1.23 and 1.39 seconds respectively on their second pass. The first short pass took 1.86 seconds. Whisper logs confirmed Metal initialization and GPU model allocation; its cumulative encoder time was 7.14 of 8.61 seconds. This suggests concentrating on encoder/streaming work before decoder knobs. Clean generated speech does not reproduce accents, microphone noise, Bluetooth startup, or the history's 10–12 second STT outliers.
+
+The installed llama binary detects the M4 Metal device and reports build `1 (6ea215d)`. The repository build scripts still name `b10276`; runtime measurements refer to the installed binary, whose hashes are saved with the results. The August handoff's CPU-fallback note should not be treated as a diagnosis of this September installation. Full Granite layer-offload logging was not available in these runs.
+
+**Implementation plan from the initial investigation.**
+
+1. Add explicit monotonic timestamps for hotkey release, capture readiness/final frame, STT queue/start/end, polish wake/start/first token/end, and paste-event posting. Retain server cache-token, prompt-evaluation and generation timings. Verify actual visible paste separately in a controlled test editor. This makes the history outliers attributable and gives subsequent changes a reliable acceptance measure.
+2. Add a deduplicated preparation operation to the local polish engine and start it at hotkey-down. Hold an activity lease so idle unloading cannot interrupt recording or inference. Prepare the current profile and example prefix before STT completes; skip all work when polishing is off. Preserve cancellation, command mode, model changes and Ask priority. On a sufficiently long recording, the measured cold preparation could be hidden almost entirely. For very short recordings only part overlaps; CPU/GPU contention and memory pressure need measurement. Keep the existing idle-memory policy initially.
+3. Evaluate the measured n-gram settings on the full polish corpus and real microphone recordings. Include Clean and Rewrite, corrections, questions, lists, names, numbers, languages and command mode. The existing guard detects gross failures, not all meaning changes. Adopt per supported backend/model only if both quality and latency hold; do not extrapolate this result to every model.
+4. Implement incremental STT while recording. Use bounded segments with overlap and reconciliation, or a streaming-capable engine, then finalize only the remaining audio at release. Keep enough context to repair boundaries and retain later corrections. Existing meeting/file segmentation is useful scaffolding, but simply concatenating independent transcripts is insufficient. The installed ONNX path currently uses CPU and a batch interface, so selecting another catalog model alone does not provide streaming. This can move much of the roughly 1.1–1.4 second warm STT work before release, with the tail and reconciliation still remaining.
+5. After reliable partial transcripts exist, consider speculative polishing of stable text during pauses. Validate the final transcript before accepting cached polish; later “scratch that” corrections can invalidate earlier wording. This is a larger change than model/prompt preparation and needs end-to-end correctness tests.
+
+**Lower-value changes.** Streaming the polish response would expose tokens earlier but still requires completion and validation for a single final polished paste. A smaller output cap does not speed up responses that already stop naturally. Removing prompt rules/examples or switching models requires quality evaluation. The 150 ms clipboard restoration timer is scheduled _after_ paste; shortening it would not shorten the inference path. Native macOS paste intentionally spaces four key events over about 30 ms to prevent a known modifier race. History persistence also occurs after paste-event posting.
+
+**Evidence and reproduction.** [Local benchmark folder](/Users/jaybremer/Documents/git/Murmur/.agent/latency-2026-09-12) contains the synthetic input requests, exact prompt/config snapshot, output JSON, server logs, WAVs, binary hashes and history aggregates. It is ignored by git. No bearer tokens or private transcript text were saved in the result files. Run the following sequentially from the repository root to repeat against the currently installed app; each script terminates its own server in a `finally` block:
+
+```sh
+python3 .agent/latency-2026-09-12/bench.py baseline
+python3 .agent/latency-2026-09-12/bench.py ngram
+python3 .agent/latency-2026-09-12/bench.py prewarm
+python3 .agent/latency-2026-09-12/stt-bench.py
+```
+
+**Implemented follow-up.** Recording now starts a deduplicated local-model preparation request with the current profile and examples. An activity lease keeps the model resident through recording and inference; the ten-minute idle policy still applies after activity ends. Shared wake/stop state, cancellable queue entries, and generation checks prevent canceled or superseded work from restarting a discarded model or pasting late.
+
+Dictation transcribes while recording, with one request in flight, silence boundaries after 700 ms, a 12-second segment cap, and two seconds of overlap after a hard cut. A unique word anchor reconciles overlap and can repair a clipped last word. Ambiguous overlap or a failed partial falls back to the complete recording. Silence-separated text preserves subsequent corrections and deliberate repetitions. File and meeting transcription share the same priority queue.
+
+During a stable pause, the local polish engine can produce one speculative candidate. Speech resuming cancels it. Finalization reuses it only when the complete final request, engine, and model match; an unfinished candidate still queued behind Ask is canceled so final dictation can take high priority. The complete output still passes the existing guard, and truncated output is refused. No partial text is pasted. Prompt rules, examples, and selected models are unchanged.
+
+The capture worklet flushes its partial final frame before the main process drains audio. The acknowledgment is bounded to 250 ms and cannot stop a newer recording. Flushing keeps a meeting's shared capture running. Clipboard restoration and native key-event spacing are unchanged.
+
+Each new history row records monotonic release-to-paste-posting time and a bounded, content-free event trace: capture readiness/first and last frames, request queue/start/wake, first token, completion/failure/cancellation, cache reuse, and paste posting. Local server cache-token, prompt-evaluation, and generation metrics survive persistence. Legacy history remains readable. Failed polish waits are included in the recorded polish duration. The legacy total still includes speaking time; summed inference time can now overlap recording and must not be interpreted as post-release wait.
+
+**Integrated local-model measurements.** Replayed synthetic WAVs at their actual 100 ms frame cadence through the production orchestrator, local engines, and shared STT queue. Compared with the sequential batch STT → polish path using the same engine settings. The baseline and optimized paths both used preheated Whisper. “Cold” means the polish server had unloaded, with OS file caches already warm; it does not mean a cold machine. One paired observation per cell, using a no-op injector:
+
+| Recording / final pause | Polish state | Batch release-to-ready | Implemented path | Reduction |
+| ----------------------- | ------------ | ---------------------: | ---------------: | --------: |
+| 3.62 s / none           | Unloaded     |                 5.07 s |           1.84 s |       64% |
+| 3.62 s / none           | Prepared     |                 1.83 s |           1.83 s |       ~0% |
+| 9.94 s / 2 s            | Unloaded     |                 5.60 s |           1.02 s |       82% |
+| 9.94 s / 2 s            | Prepared     |                 2.54 s |           1.05 s |       59% |
+| 25.30 s / none          | Unloaded     |                 8.16 s |           4.38 s |       46% |
+| 25.30 s / none          | Prepared     |                 5.55 s |           4.32 s |       22% |
+
+The short paired outputs were identical. Medium and long outputs retained the content, with some differences in filler removal and list wording. The long incremental transcript retained every spoken word after normalizing punctuation/case. One additional real-model correction-across-pause pair preserved the identical raw and polished text, including invoice 1247, Morgan, and the correction from Tuesday to Wednesday. Its earlier speculative result was canceled when speech resumed; with 3.5 seconds of final silence, the completed corrected result took 5 ms from release to the no-op insertion, versus 3.69 seconds for batch processing. The silence is part of recording time; this is not a claim that speaking to visible text takes 5 ms.
+
+The final implementation additionally refreshes the prefix each recording to handle Ask/History displacing the slot, and cancels speculative candidates still queued behind Ask. The correction run includes these changes; the first six pairs preceded those lifecycle refinements. The original cold preparation opportunity remains distinct from the warm-file-cache replay above. These clean generated samples do not measure accents, microphone noise, Bluetooth startup, power consumption, or tail latency under load. Incremental processing can use more total inference work to reduce waiting after release.
+
+**N-gram evaluation and decision.** Expanded the comparison to 51 paired requests: the existing 20-case corpus plus names/numbers, French, Spanish and a list, in both Clean and Rewrite, plus three command edits. Baseline median was 644 ms and n-gram median 679 ms; total request time rose from 38.48 to 41.29 seconds (+7.3%). Fifty outputs were identical. The remaining Rewrite output varied in phrasing without losing the request. Both variants passed 49/51 guard checks; both Spanish-in-English-profile cases translated incorrectly and were rejected by the existing guard. There was no truncation. This broader result does not justify default enablement despite the initial long-passage gains. N-gram decoding is therefore **off by default**, with an explicit `MURMUR_NGRAM=1` experiment gated to the tested Granite/Apple Silicon pair and runtime-supported flags. The default path does not launch a capability probe.
+
+**Verification and reproduction.** The full application/shared tests, type checking, lint, production build, and native compilation pass. Lint retains two pre-existing unused-disable warnings in the older polish evaluator. Focused coverage includes final-frame delivery, overlapping captures, exact candidate invalidation, correction/repetition boundaries, uncertain-overlap fallback, cancellation, queue draining, shared wake, idle leases, model replacement, and strict SSE completion.
+
+A real Electron 43 AudioContext/AudioWorklet test with Chromium's synthetic microphone delivered the final 960-sample partial frame before acknowledgment, continued sending frames after flush, and released capture cleanly. Real microphone audio and native cross-app visible paste remain unverified: this test runner has no macOS Accessibility permission. No permission settings, installed application, or user history were modified. The measured end point is readiness/paste-event submission, not the destination's first rendered frame.
+
+A reusable opt-in harness is committed in `scripts/latency-eval/` with configuration and reproduction instructions in its README. Extended corpus inputs/results, integrated traces, correction WAVs/results, and the Electron capture check live in the ignored `.agent/latency-implementation/` folder. Recordings and result text are synthetic. The regular test suite does not start real models.
