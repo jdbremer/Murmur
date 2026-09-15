@@ -367,11 +367,20 @@ export class MeetingRecorder extends EventEmitter<MeetingRecorderEvents> {
         // audio with no speech in it at all; this catches the case that passes
         // the gate — a stretch quiet enough to hold no words but loud enough to
         // look like someone might be speaking.
-        if (session.confidence.isInvention(text, transcript.avgLogProb)) {
+        //
+        // Not on whisper.cpp's scores, though. The margin (0.06) was fitted to
+        // Granite Speech; for the same judgement on Whisper, stripHallucinatedTail
+        // allows 0.25, four times the gap, because Whisper's confidence swings
+        // far more between honest segments. Whisper never reached this check
+        // before — it was asked for a response format with no scores in it — so
+        // withholding them keeps its meetings as they were until a margin is
+        // measured for Whisper.
+        const score = engine.id === 'whisper-cpp' ? null : transcript.avgLogProb
+        if (session.confidence.isInvention(text, score)) {
           this.#log.info(`dropped a likely invention: ${JSON.stringify(text)}`)
           return
         }
-        session.confidence.note(transcript.avgLogProb)
+        session.confidence.note(score)
 
         const segment: MeetingSegment = {
           id: randomUUID(),

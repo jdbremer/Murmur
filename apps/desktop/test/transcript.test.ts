@@ -191,8 +191,9 @@ describe('SessionConfidence', () => {
   })
 
   it('does nothing when the engine reports no confidence', () => {
-    // whisper.cpp reports it, the ONNX host reports it; anything that does not
-    // simply keeps every segment rather than guessing.
+    // The ONNX host reports it; the meeting recorder withholds whisper.cpp's,
+    // whose scale the margin was not fitted to. Either way, no score means
+    // every segment is kept rather than guessed at.
     expect(clean().isInvention('Thank you.', null)).toBe(false)
     expect(clean().isInvention('Thank you.', undefined)).toBe(false)
   })

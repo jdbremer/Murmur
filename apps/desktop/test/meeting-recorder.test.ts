@@ -37,16 +37,22 @@ afterEach(() => {
 })
 
 /** Returns whatever text was queued, in order, so tracks stay identifiable. */
-function fakeEngine(texts: string[]): SttEngine {
+function fakeEngine(
+  texts: string[],
+  { id = 'whisper-cpp', scores = [] }: { id?: SttEngine['id']; scores?: number[] } = {},
+): SttEngine {
   let at = 0
   return {
-    id: 'whisper-cpp',
+    id,
     load: async () => {},
-    transcribe: async (): Promise<Transcript> => ({
-      text: texts[at++ % texts.length] ?? '',
-      avgLogProb: null,
-      durationMs: 1,
-    }),
+    transcribe: async (): Promise<Transcript> => {
+      const index = at++
+      return {
+        text: texts[index % texts.length] ?? '',
+        avgLogProb: scores[index] ?? null,
+        durationMs: 1,
+      }
+    },
     unload: async () => {},
     status: () =>
       ({
@@ -190,6 +196,49 @@ describe('MeetingRecorder', () => {
 
     expect(text).toContain('You:** mine')
     expect(text).toContain('Them:** theirs')
+  })
+
+  it('judges an invented "thank you" by its confidence, but never on Whisper’s scores', async () => {
+    // SessionConfidence's margin was fitted to the ONNX engines. Whisper's
+    // scores swing far more between honest segments, so the recorder withholds
+    // them: a "Thank you." that one engine's numbers condemn is kept when the
+    // same numbers come from whisper.cpp.
+    const transcript = async (id: SttEngine['id']): Promise<string> => {
+      const engine = fakeEngine(['First point.', 'Second point.', 'Thank you.'], {
+        id,
+        scores: [-0.02, -0.03, -0.4],
+      })
+      const systemAudio = fakeSystemAudio()
+      const recorder = new MeetingRecorder({
+        capture: new CaptureController({
+          ipc: { emit: () => {} } as never,
+          target: () => ({}) as never,
+          log: createNullLogger(),
+        }),
+        frames: new FrameBus(),
+        systemAudio,
+        queue: new TranscribeQueue({ isBusy: () => false }),
+        stt: () => engine,
+        settings: () => ({
+          ...createDefaultSettings(),
+          meetings: { ...createDefaultSettings().meetings, enabled: true, folder },
+        }),
+        defaultFolder: folder,
+        persist: () => {},
+        log: createNullLogger(),
+      })
+
+      await recorder.start(`Scored by ${id}`, null)
+      for (let segment = 0; segment < 3; segment += 1) speak((frame) => systemAudio.emit(frame))
+      const record = await recorder.stop()
+      return readFileSync(record?.path ?? '', 'utf8')
+    }
+
+    const onnx = await transcript('onnx-runtime')
+    expect(onnx).toContain('Second point.')
+    expect(onnx).not.toContain('Thank you.')
+
+    expect(await transcript('whisper-cpp')).toContain('Thank you.')
   })
 
   it('records the meeting even when the engine is gone, with an honest gap', async () => {

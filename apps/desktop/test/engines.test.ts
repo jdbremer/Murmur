@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -21,7 +21,9 @@ import {
 import {
   averageLogProb,
   buildInitialPrompt,
+  inferenceForm,
   pickModelFile,
+  transcriptFromResponse,
 } from '../src/main/engines/stt/whisper-cpp'
 import { encodeWav, WAV_HEADER_BYTES } from '../src/main/engines/stt/wav'
 import { redact, scrubSecrets } from '../src/main/logging'
@@ -272,6 +274,46 @@ describe('whisper request helpers (PLAN §6.4)', () => {
     expect(averageLogProb({})).toBeNull()
     expect(averageLogProb({ segments: [{ text: 'hi' }] })).toBeNull()
     expect(averageLogProb({ segments: [{ avg_logprob: Number.NaN }] })).toBeNull()
+  })
+})
+
+describe('whisper-server responses', () => {
+  /**
+   * Recorded from whisper.cpp v1.9.2's whisper-server running large-v3-turbo:
+   * one synthesized utterance, asked for in each response format.
+   */
+  const recorded = (name: string) =>
+    JSON.parse(readFileSync(join(__dirname, '__fixtures__/whisper-server', name), 'utf8')) as {
+      text?: string
+      segments?: { text?: string; avg_logprob?: number; start?: number; end?: number }[]
+    }
+
+  it('asks for the response format that carries segments', () => {
+    // Plain `json` is the text and nothing else, so the tail guard was handed
+    // an empty segment list on every request and never ran.
+    expect(Object.keys(recorded('json.json'))).toEqual(['text'])
+    expect(recorded('verbose-json.json').segments).toHaveLength(3)
+
+    const form = inferenceForm(new Float32Array(160), { language: 'en', vocabulary: [] })
+    expect(form.get('response_format')).toBe('verbose_json')
+  })
+
+  it('rebuilds the transcript from the segments', () => {
+    expect(transcriptFromResponse(recorded('verbose-json.json'))).toEqual({
+      text: 'I think we should split the milestone so the risky work lands first. Do you know what I mean?',
+      dropped: null,
+    })
+  })
+
+  it('drops an invented reply that arrives as its own, less confident segment', () => {
+    // -1.1 is what this sidecar scored the tail it invented when the same
+    // audio ended in noise, against -0.09 or better for the speech before it.
+    const response = recorded('verbose-json.json')
+    response.segments?.push({ text: ' Yeah.', start: 4.98, end: 5.78, avg_logprob: -1.1 })
+    expect(transcriptFromResponse(response)).toEqual({
+      text: 'I think we should split the milestone so the risky work lands first. Do you know what I mean?',
+      dropped: 'Yeah.',
+    })
   })
 })
 

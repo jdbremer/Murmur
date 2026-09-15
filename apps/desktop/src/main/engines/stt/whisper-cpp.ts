@@ -39,7 +39,8 @@ import { encodeWav } from './wav'
  *
  * `whisper-server` exposes `POST /inference` as `multipart/form-data` with a
  * `file` part plus form fields. We send 16-bit WAV because that is the format
- * every build reads, ask for `response_format=json`, and pass the Dictionary as
+ * every build reads, ask for `response_format=verbose_json` (plain `json` drops
+ * the segments — see {@link inferenceForm}), and pass the Dictionary as
  * `prompt` — whisper.cpp maps that onto `initial_prompt`, which is the biasing
  * hook PLAN §6.4 specifies.
  *
@@ -192,24 +193,13 @@ export class WhisperCppEngine implements SttEngine {
     }
 
     const started = Date.now()
-    const form = new FormData()
-    form.append(
-      'file',
-      new Blob([encodeWav(pcm, AUDIO.sampleRate)], { type: 'audio/wav' }),
-      'utterance.wav',
-    )
-    form.append('response_format', 'json')
-    form.append('temperature', '0')
-    if (options.language && options.language !== 'auto') form.append('language', options.language)
-    const prompt = buildInitialPrompt(options.vocabulary)
-    if (prompt) form.append('prompt', prompt)
 
     // loopbackFetch refuses a non-loopback base URL outright: if something
     // replaced it, the audio must fail loudly rather than leave the machine
     // (PLAN §10.3).
     const response = await loopbackFetch(`${baseUrl}/inference`, {
       method: 'POST',
-      body: form,
+      body: inferenceForm(pcm, options),
       token,
       signal: options.signal ?? AbortSignal.timeout(TIMEOUTS.sidecarRequestMs),
     })
@@ -219,28 +209,10 @@ export class WhisperCppEngine implements SttEngine {
     }
 
     const payload = (await response.json()) as WhisperResponse
-
-    // Whisper invents a short agreeable sentence when an utterance ends in
-    // near-silence — "Okay." "Yeah." "Thank you." The guard needs the segments
-    // to see it, so the text is rebuilt from them rather than taken from
-    // `payload.text`, which has already flattened them together.
-    const segments = (payload.segments ?? []).map((segment) => ({
-      text: segment.text,
-      avgLogProb: segment.avg_logprob,
-    }))
-    const stripped = stripHallucinatedTail(segments)
-    if (stripped.dropped) {
-      this.#log.debug(`dropped a hallucinated tail → ${redact(stripped.dropped)}`)
+    const { text, dropped } = transcriptFromResponse(payload)
+    if (dropped) {
+      this.#log.debug(`dropped a hallucinated tail → ${redact(dropped)}`)
     }
-
-    // Not `.trim()`: whisper.cpp joins its segments with newlines and a segment
-    // boundary is a pause, so trimming the ends leaves a line break wherever
-    // the speaker drew breath. See transcript.ts.
-    const joined =
-      stripped.segments.length > 0
-        ? stripped.segments.map((segment) => segment.text ?? '').join(' ')
-        : (payload.text ?? '')
-    const text = normaliseTranscript(joined)
     const durationMs = Date.now() - started
     this.#log.debug(`transcribed in ${durationMs} ms →`, redact(text))
 
@@ -308,6 +280,64 @@ export class WhisperCppEngine implements SttEngine {
 /** The ggml weights file inside a downloaded model directory. */
 export function pickModelFile(model: ModelRef): string | null {
   return model.files.find((file) => file.endsWith('.bin')) ?? null
+}
+
+/**
+ * The `/inference` form for one utterance.
+ *
+ * `verbose_json`, never plain `json`, and the difference is not cosmetic. Plain
+ * `json` is `{ text }` and nothing else: no segments, no `avg_logprob`. Every
+ * check downstream that reads segments then receives an empty list and quietly
+ * does nothing, which is exactly what `stripHallucinatedTail` did in every
+ * release from 0.5.1 through 0.6.9 — the "Does that make sense? Yeah." it was
+ * written to remove went on reaching transcripts, and nothing said the guard had
+ * never run. `test/__fixtures__/whisper-server` holds the same audio in both
+ * formats.
+ */
+export function inferenceForm(
+  pcm: Float32Array,
+  options: Pick<UtteranceOptions, 'language' | 'vocabulary'>,
+): FormData {
+  const form = new FormData()
+  form.append(
+    'file',
+    new Blob([encodeWav(pcm, AUDIO.sampleRate)], { type: 'audio/wav' }),
+    'utterance.wav',
+  )
+  form.append('response_format', 'verbose_json')
+  form.append('temperature', '0')
+  if (options.language && options.language !== 'auto') form.append('language', options.language)
+  const prompt = buildInitialPrompt(options.vocabulary)
+  if (prompt) form.append('prompt', prompt)
+  return form
+}
+
+/**
+ * The transcript in a whisper-server response, with an invented tail removed.
+ *
+ * Whisper invents a short agreeable sentence when an utterance ends in
+ * near-silence — "Okay." "Yeah." "Thank you." The guard needs the segments to
+ * see it, so the text is rebuilt from them rather than taken from
+ * `payload.text`, which has already flattened them together.
+ */
+export function transcriptFromResponse(payload: WhisperResponse): {
+  text: string
+  dropped: string | null
+} {
+  const segments = (payload.segments ?? []).map((segment) => ({
+    text: segment.text,
+    avgLogProb: segment.avg_logprob,
+  }))
+  const stripped = stripHallucinatedTail(segments)
+
+  // Not `.trim()`: whisper.cpp joins its segments with newlines and a segment
+  // boundary is a pause, so trimming the ends leaves a line break wherever
+  // the speaker drew breath. See transcript.ts.
+  const joined =
+    stripped.segments.length > 0
+      ? stripped.segments.map((segment) => segment.text ?? '').join(' ')
+      : (payload.text ?? '')
+  return { text: normaliseTranscript(joined), dropped: stripped.dropped }
 }
 
 /**
