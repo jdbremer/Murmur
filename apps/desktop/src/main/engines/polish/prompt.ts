@@ -443,7 +443,9 @@ const SPOKEN_FORMS: Record<string, string> = {
   cuz: 'because',
   yeah: 'yes',
   yep: 'yes',
+  yup: 'yes',
   nope: 'no',
+  ok: 'okay',
   till: 'until',
   lemme: 'let',
   dunno: 'know',
@@ -582,7 +584,90 @@ function inventedOpener(source: ReadonlySet<string>, polished: string): string |
   return null
 }
 
+/**
+ * Bare answers to a yes/no question, in the folded forms {@link SPOKEN_FORMS}
+ * produces — "yeah" arrives here as "yes", "nope" as "no".
+ */
+const REPLY_WORDS = new Set([
+  'yes',
+  'no',
+  'okay',
+  'sure',
+  'correct',
+  'exactly',
+  'absolutely',
+  'certainly',
+  'definitely',
+])
+
+/** Every word, folded as {@link contentWords} folds them, with nothing filtered out. */
+function spokenWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word.length > 0)
+    .map((word) => SPOKEN_FORMS[word] ?? word)
+}
+
+/**
+ * The model answering a question the speaker asked, found where answers land.
+ *
+ * The grounding ratio cannot see this, and no threshold would help, because an
+ * answer to a question is built out of the question. "Is the build green? Yes,
+ * the build is green." accounts for every content word, and "yes" is not one. A
+ * fresh sentence after the question fares no better: "Where did we put the
+ * migration script? It's in the scripts folder." is half question, and the
+ * question is perfectly grounded, so it carries the answer over the floor. Of
+ * thirteen answers of these shapes written to test it, the guard as it stood
+ * accepted twelve — the thirteenth only because it ran past the length cap.
+ *
+ * So this looks in the two places an answer goes: the start of the output, and
+ * whatever follows its last question mark.
+ *
+ *  - **A bare reply nobody said** — "Yes", "No", "Sure", "Correct" — opening
+ *    either one. The test, as for {@link inventedOpener}, is whether the word
+ *    was spoken, since someone who ends on "yeah" said "yeah". It is a check of
+ *    its own rather than more openers because these are function words, and
+ *    `inventedOpener` only decides on content words.
+ *  - **A sentence after the question made mostly of new words** — the grounding
+ *    ratio over just that stretch, where the question cannot vouch for it.
+ *
+ * A reply the transcript already holds is left alone. "Does that make sense?
+ * Yeah." is either something the speaker said or Whisper's invention, and the
+ * second is `stripHallucinatedTail`'s to remove, before polishing ever starts.
+ */
+function inventedReply(raw: string, polished: string): string | null {
+  const spoken = new Set(spokenWords(raw))
+  const unspokenReply = (text: string): string | null => {
+    const first = spokenWords(text)[0]
+    return first !== undefined && REPLY_WORDS.has(first) && !spoken.has(first) ? first : null
+  }
+
+  const opener = unspokenReply(polished)
+  if (opener !== null) return `the model answered "${opener}", which the speaker never said`
+
+  const question = polished.lastIndexOf('?')
+  if (question === -1) return null
+  const after = polished.slice(question + 1)
+
+  const reply = unspokenReply(after)
+  if (reply !== null) return `the model answered the question with "${reply}"`
+
+  const source = new Set(contentWords(raw))
+  const words = contentWords(after)
+  if (words.length < 2 || source.size === 0) return null
+  const ratio = words.filter((word) => source.has(word)).length / words.length
+  if (ratio >= MIN_GROUNDED_RATIO) return null
+  return `the model answered the question (${Math.round(ratio * 100)}% of what follows it came from the transcript)`
+}
+
 function detectAnswer(raw: string, polished: string): string | null {
+  // Ahead of the floor below, which "Is the build green? Yes." would pass: two
+  // content words are too few to judge a ratio by, and it is still an answer.
+  const replied = inventedReply(raw, polished)
+  if (replied !== null) return replied
+
   const source = new Set(contentWords(raw))
   const words = contentWords(polished)
   // Too few content words to judge — "OK, sounds good." is legitimate and

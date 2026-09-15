@@ -535,6 +535,46 @@ describe('checkPolishOutput — answering, not editing', () => {
       expect(checkPolishOutput(raw, polished).ok).toBe(false)
     }
   })
+
+  it('rejects an answer tacked onto the question it answers', () => {
+    // The question survives, question mark and all, so nothing reads as
+    // dropped — and the answer after it is either a function word the ratio
+    // ignores or built from the question's own words.
+    const answers: [string, string][] = [
+      ['is the build green', 'Is the build green? Yes.'],
+      [
+        'Hey, can you check whether the deploy finished?',
+        'Hey, can you check whether the deploy finished? Yeah.',
+      ],
+      ['is it okay if i push to main', 'Is it okay if I push to main? No.'],
+      [
+        'can you send me the invoice when you get a chance',
+        'Can you send me the invoice when you get a chance? Sure.',
+      ],
+      [
+        'are you sure everything is taken care of',
+        'Are you sure everything is taken care of? Yes, everything is taken care of.',
+      ],
+      [
+        'where did we put the migration script',
+        "Where did we put the migration script? It's in the scripts folder.",
+      ],
+    ]
+    for (const [raw, polished] of answers) {
+      expect(checkPolishOutput(raw, polished), polished).toMatchObject({
+        ok: false,
+        reason: 'answered',
+      })
+    }
+  })
+
+  it('rejects a bare answer given in place of the question', () => {
+    // Two content words, too few for the ratio: only the unspoken "Yes" says it.
+    expect(checkPolishOutput('is the build green', 'Yes, the build is green.')).toMatchObject({
+      ok: false,
+      reason: 'answered',
+    })
+  })
 })
 
 describe('checkPolishOutput — what the guard must never reject', () => {
@@ -592,6 +632,36 @@ describe('checkPolishOutput — what the guard must never reject', () => {
       checkPolishOutput(
         'would you like to join us for the retro on friday afternoon',
         'Would you like to join us for the retro on Friday afternoon?',
+      ).ok,
+    ).toBe(true)
+  })
+
+  it('keeps an answer the speaker gave to their own question', () => {
+    // Someone who ends on "yeah" said "yeah". When they did not, the invented
+    // tail is stripHallucinatedTail's to remove, before the model sees it.
+    expect(
+      checkPolishOutput(
+        'did it deploy yeah it finished an hour ago',
+        'Did it deploy? Yes, it finished an hour ago.',
+      ).ok,
+    ).toBe(true)
+    expect(checkPolishOutput('is that right okay cool', 'Is that right? OK, cool.').ok).toBe(true)
+  })
+
+  it('keeps what the speaker went on to say after a question', () => {
+    expect(checkPolishOutput('can you review this thanks', 'Can you review this? Thanks.').ok).toBe(
+      true,
+    )
+    expect(
+      checkPolishOutput(
+        'what do you think i think we should go with option b',
+        'What do you think? I think we should go with option B.',
+      ).ok,
+    ).toBe(true)
+    expect(
+      checkPolishOutput(
+        'are we still on for lunch let me know',
+        'Are we still on for lunch? Let me know.',
       ).ok,
     ).toBe(true)
   })
