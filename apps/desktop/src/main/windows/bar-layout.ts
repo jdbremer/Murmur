@@ -49,6 +49,21 @@ export const BAR_WIDTH = 360
 export const BAR_HEIGHT = 250
 /** Gap between the pill and whatever is below it (PLAN §2.1). */
 export const BAR_MARGIN_BOTTOM = 10
+/**
+ * How far above the bottom of its window the pill sits — and so how far the
+ * window drops to keep the pill exactly where it was on screen.
+ *
+ * The pill casts light now: while listening, a bloom of the rim's colours
+ * falls on the desktop around it, below the capsule as well as above. Flush
+ * with the window's bottom edge, that light would be cut off in a hard
+ * horizontal line across whatever the user is working in. The floor gives it
+ * room to fade to nothing first. It hangs into the Dock's strip when the Dock
+ * is showing, which costs nothing: the window is transparent and
+ * click-through everywhere but the pill.
+ *
+ * `PILL.floor` in the renderer must equal this; `bar-layout.test.ts` asserts it.
+ */
+export const BAR_FLOOR = 24
 
 // ---------------------------------------------------------------------------
 // Corner nub: flush into a bottom corner
@@ -136,7 +151,7 @@ export function barWindowBounds(display: DisplayRects, layout: BarLayout): Rect 
   }
   return {
     x: Math.round(bounds.x + (bounds.width - BAR_WIDTH) / 2),
-    y: Math.round(workArea.y + workArea.height - BAR_HEIGHT - BAR_MARGIN_BOTTOM),
+    y: Math.round(workArea.y + workArea.height - BAR_HEIGHT - BAR_MARGIN_BOTTOM + BAR_FLOOR),
     width: BAR_WIDTH,
     height: BAR_HEIGHT,
   }

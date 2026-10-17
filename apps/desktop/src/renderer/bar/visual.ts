@@ -84,37 +84,13 @@ export const BAR = {
   /** Error auto-dismiss (PLAN §2.1) — likewise shared. */
   errorHoldMs: MOMENTARY_HOLD_MS.error,
   /**
-   * The live wave (PLAN §2.1) — see `waveOffsets` for the shape itself.
-   *
-   * `waveWidth` is the drawn span inside the 84 px capsule, leaving even
-   * margins; `waveAmplitude` is the peak deviation from the centreline at full
-   * voice, which at 3.2 px keeps the crests clear of a 12 px capsule's rim.
-   * The period is long on purpose: this should read as a slow swell, not a
-   * signal. Anything under about a second starts to look like a readout.
-   */
-  waveSamples: 56,
-  waveWidth: 60,
-  waveAmplitude: 3.2,
-  waveCycles: 1.6,
-  wavePeriodMs: 2600,
-  waveLineWidth: 1.6,
-  /**
-   * Discrete bar defaults, kept for the two places that still draw bars: the
-   * corner orb's rays (which pass their own min/max) and the Reduce Motion
-   * fallback, where a static row of bars is right precisely because nothing is
-   * allowed to move. The pill's own live drawing is the wave above.
+   * Discrete bar defaults for the corner orb's rays (which pass their own
+   * min/max) and its waveform history. The pill draws its own spectrum — see
+   * {@link PILL}.
    */
   waveformBars: 12,
   waveformMinHeight: 2,
   waveformMaxHeight: 7,
-  /**
-   * The ambient halo's box, relative to the capsule it sits behind: this much
-   * wider, and this tall. Here rather than in the renderer so the geometry is
-   * pinned by the same tests as everything else — and because a halo narrower
-   * than its pill would read as a shadow, not a light.
-   */
-  haloSpreadX: 48,
-  haloHeight: 28,
   /** One shimmer sweep across the pill while processing. */
   shimmerPeriodMs: 1100,
 } as const
@@ -173,10 +149,13 @@ export const BAR_SHADOW =
   '0 1px 1px rgba(0,0,0,0.22), ' +
   'inset 0 1px 0 rgba(255,255,255,0.09), inset 0 0 0 0.5px rgba(255,255,255,0.05)'
 
-/** The cluster buttons' lighter stack — a 30 px chip does not cast a 44 px shadow. */
-export const CLUSTER_SHADOW =
-  '0 1px 2px rgba(0,0,0,0.30), 0 4px 12px rgba(0,0,0,0.30), 0 12px 28px rgba(0,0,0,0.34), ' +
-  'inset 0 1px 0 rgba(255,255,255,0.10)'
+/**
+ * The hover buttons' shadow. A real one, unlike the pill's: they float above
+ * the screen edge for as long as the pointer is on them, and on a white window
+ * an unshadowed black chip looks printed on. Kept tight — a wide blur over a
+ * transparent window lands on whatever the user is reading.
+ */
+export const CLUSTER_SHADOW = '0 1px 2px rgba(0,0,0,0.28), 0 4px 12px rgba(0,0,0,0.18)'
 
 /**
  * A soft state-coloured rim glow layered onto {@link BAR_SHADOW}: cool while
@@ -255,18 +234,11 @@ export interface BarVisual {
 }
 
 /**
- * Map one dictation event to the pill's appearance.
- *
- * Hover is deliberately *not* an input here any more. The pill used to widen on
- * hover to fit three glyphs inside itself, which meant the thing you were
- * pointing at moved and then had controls crammed into it. It now gets out of
- * the way instead: the renderer collapses this pill and puts {@link
- * describeCluster}'s buttons in its place, at a size worth clicking.
+ * The state model both indicator styles share: what each dictation state
+ * *means* — its shape, colours, words. The corner orb draws it directly
+ * ({@link describeNub}); the pill draws its own Island grammar over the same
+ * states ({@link describePill}) and borrows the words.
  */
-export function describeBar(event: DictationEvent, recording = false): BarVisual {
-  return { ...describeBase(event), recording }
-}
-
 function describeBase(event: DictationEvent): BarVisual {
   switch (event.state) {
     case 'idle':
@@ -374,6 +346,334 @@ function describeBase(event: DictationEvent): BarVisual {
         recording: false,
       }
   }
+}
+
+// ---------------------------------------------------------------------------
+// The pill: Island (PLAN §2.1, the October redesign)
+// ---------------------------------------------------------------------------
+
+/**
+ * The pill's geometry and motion, in one place so the tests can pin it.
+ *
+ * The redesign in one sentence: **a true-black capsule that moves like an
+ * object and says what it is doing.** The previous pill was a translucent
+ * 84 × 12 hairline whose working states all drew the same white line, so
+ * "transcribing" and "polishing" were indistinguishable and nothing about it
+ * changed with the Mac's appearance. This one borrows the Dynamic Island's
+ * grammar instead:
+ *
+ *  - **Black in both appearances.** It reads as part of the machine, not as a
+ *    window, and black is the one fill that holds its contrast over any
+ *    wallpaper and any document. Light mode earns it a small contact shadow;
+ *    dark mode a hairline rim. Nothing else changes.
+ *  - **Springs, not curves.** Size and position are {@link Spring}s, so a
+ *    morph interrupted by the next state bends instead of restarting.
+ *  - **Content-led states.** A spectrum while you speak; the same bars sat
+ *    down as a ripple while it transcribes; a named "Polishing" step; the
+ *    capsule pulled into a circle around the ✓.
+ *  - **One flourish, and only while it can hear you**: an iridescent rim and a
+ *    bloom of the same light on the desktop behind it, brightening with your
+ *    voice. The moment the key comes up the light goes out — it is the
+ *    listening light, not decoration.
+ */
+export const PILL = {
+  /**
+   * The resting sliver — smaller than the 44 × 8 it replaces and still a
+   * capsule, not a dot: the hover target stays the pill's own width plus
+   * slack (see Bar.tsx `hits`).
+   */
+  restWidth: 40,
+  restHeight: 8,
+  /** Resting while a meeting records: just enough room for the red light. */
+  restRecordingWidth: 48,
+  restRecordingHeight: 14,
+  /**
+   * One size for the whole working part of a dictation — listening,
+   * transcribing, polishing, inserting. The pill grows once, holds still while
+   * you think, and collapses once; the old lesson (four widths per utterance
+   * read as fidgeting) still holds.
+   *
+   * 144 is sized from the inside out: eleven 3 px bars on a 3 px gap span
+   * 63 px, the hands-free badge needs 26 px on the left and the timer 40 on
+   * the right, and the spectrum stays centred between them.
+   */
+  width: 144,
+  height: 28,
+  /** The ✓ pulls the capsule into a circle, a touch taller than the pill. */
+  checkSize: 30,
+  /** Error pills size to their label, within these bounds. */
+  messageMinWidth: 120,
+  messageMaxWidth: 300,
+  /** Glyph (14) + gap (6) + side padding (16 each) around the label. */
+  messagePadding: 52,
+  /** ~6.9 px per character of 12.5 px semibold SF. */
+  messageCharWidth: 6.9,
+  /**
+   * How far above the bottom of its window the pill sits.
+   *
+   * Room for the bloom to fade out on the desktop *below* the capsule. A
+   * light clipped by the window's bottom edge would draw a hard horizontal
+   * line across whatever the user is working in. The window drops by the same
+   * amount, so the pill stays exactly where it was on screen: `BAR_FLOOR` in
+   * `main/windows/bar-layout.ts` must equal this, and `bar-layout.test.ts`
+   * asserts it.
+   */
+  floor: 24,
+  /** The morph: settles in about half a second, one soft overshoot. */
+  morph: { response: 0.46, damping: 0.74 },
+  /**
+   * The error shake — a stiff, barely damped spring kicked sideways, the way a
+   * wrong password shakes the macOS login field. ~11 px of first swing.
+   */
+  shake: { response: 0.32, damping: 0.18 },
+  shakeKick: 220,
+  /** The listening light's brightness: smooth, never overshooting. */
+  glow: { response: 0.42, damping: 1 },
+  /** The spectrum. */
+  bars: 11,
+  barWidth: 3,
+  barGap: 3,
+  /** A silent bar is a dot. */
+  barMin: 3,
+  /** Five px of black above and below the tallest bar. */
+  barMax: 18,
+  /** The transcribing ripple: one pass a second, ~half a bar of lag per dot. */
+  rippleHz: 0.95,
+  ripplePhase: 0.48,
+  rippleLift: 6,
+  /** The canvas the bars are drawn on — fixed, centred, clipped by the pill. */
+  canvasWidth: 72,
+  /**
+   * The bloom behind the pill: a soft disc of the rim's colours, this much
+   * larger than the capsule, rasterised once and only ever scaled, turned and
+   * faded by the compositor.
+   *
+   * The disc is drawn *small* — 120 px, scaled up to the ~200 × 70 it covers.
+   * It is all soft gradient, so upscaling it is invisible, and rasterising a
+   * quarter of the pixels is what keeps the first frame after the window
+   * reappears inside its budget.
+   */
+  bloomSpreadX: 56,
+  bloomSpreadY: 40,
+  bloomDisc: 120,
+  /**
+   * The rim's turning disc: just wider than the lit capsule's diagonal
+   * (√(144² + 28²) ≈ 147), and no wider — every pixel of it is rasterised.
+   */
+  rimDisc: 156,
+  /** Two slow, different turns, so rim and bloom never visibly lock step. */
+  rimTurnMs: 4600,
+  bloomTurnMs: 7000,
+  /** Reduce Motion: the level still shows, a few times a second. */
+  reducedMotionFrameMs: 200,
+} as const
+
+/** The pill's colours. The body is the same in both appearances. */
+export const PILL_COLOR = {
+  body: '#000000',
+  /** The hairline that keeps black legible on a dark wallpaper. */
+  edge: 'rgba(255,255,255,0.16)',
+  ink: '#ffffff',
+  inkSoft: 'rgba(255,255,255,0.62)',
+  handsFree: '#30d158',
+  command: '#64a6ff',
+  success: '#30d158',
+  error: '#ff6b5e',
+  recording: '#ff453a',
+} as const
+
+/**
+ * The listening light: Apple-Intelligence iridescence, cyan through violet
+ * and rose to amber and back. A conic gradient, so turning it moves the colour
+ * round the rim without repainting a thing.
+ */
+export const PILL_IRIDESCENCE =
+  'conic-gradient(from 0deg, #5ce1ff, #4f8cff, #9a6bff, #ff5fb0, #ffb34f, #ffe45c, #5ce1ff)'
+
+/** What the pill draws inside itself. */
+export type PillShape =
+  /** Nothing — the resting sliver is the statement. */
+  | 'rest'
+  /** The live spectrum. */
+  | 'spectrum'
+  /** The bars sat down as dots, a ripple running through them. */
+  | 'ripple'
+  /** A named step: a glyph and a word ("Polishing", "Editing"). */
+  | 'step'
+  /** The ✓, in a circle. */
+  | 'check'
+  /** An error: warning glyph and a short label. */
+  | 'message'
+
+export interface PillVisual {
+  shape: PillShape
+  width: number
+  height: number
+  /** The iridescent rim and the desktop bloom are on. */
+  lit: boolean
+  /** A one-off wash of colour behind the pill. */
+  tone: 'success' | 'error' | null
+  /** The small mark at the pill's leading edge while listening. */
+  badge: 'handsFree' | 'command' | null
+  /** The glyph beside the label, for `step` and `message`. */
+  glyph: 'sparkle' | 'pen' | 'warning' | null
+  label: string
+  /** Hands-free shows how long it has been listening. */
+  timer: boolean
+  recording: boolean
+  ariaLabel: string
+  announce: boolean
+}
+
+/**
+ * Map one dictation event to the pill.
+ *
+ * The words for assistive tech come from the shared state model unchanged, so
+ * VoiceOver says exactly what it said before the redesign.
+ */
+export function describePill(event: DictationEvent, recording = false): PillVisual {
+  const base = describeBase(event)
+  const common = {
+    lit: false,
+    tone: null,
+    badge: null,
+    glyph: null,
+    label: '',
+    timer: false,
+    recording,
+    ariaLabel: base.ariaLabel,
+    announce: base.announce,
+  } satisfies Partial<PillVisual>
+
+  switch (event.state) {
+    case 'idle':
+      return {
+        ...common,
+        shape: 'rest',
+        width: recording ? PILL.restRecordingWidth : PILL.restWidth,
+        height: recording ? PILL.restRecordingHeight : PILL.restHeight,
+      }
+    case 'listening':
+      return {
+        ...common,
+        shape: 'spectrum',
+        width: PILL.width,
+        height: PILL.height,
+        lit: true,
+        badge: event.command ? 'command' : event.handsFree ? 'handsFree' : null,
+        timer: event.handsFree,
+      }
+    case 'processing':
+      if (event.command) {
+        return {
+          ...common,
+          shape: 'step',
+          width: PILL.width,
+          height: PILL.height,
+          glyph: 'pen',
+          label: 'Editing',
+        }
+      }
+      if (event.stage === 'polishing') {
+        return {
+          ...common,
+          shape: 'step',
+          width: PILL.width,
+          height: PILL.height,
+          glyph: 'sparkle',
+          label: 'Polishing',
+        }
+      }
+      return { ...common, shape: 'ripple', width: PILL.width, height: PILL.height }
+    case 'inserting':
+      return { ...common, shape: 'ripple', width: PILL.width, height: PILL.height }
+    case 'inserted':
+      return {
+        ...common,
+        shape: 'check',
+        width: PILL.checkSize,
+        height: PILL.checkSize,
+        tone: 'success',
+      }
+    case 'error': {
+      // The short, code-keyed label, never the event's `message` — see
+      // DICTATION_ERROR_LABEL. The long form is the aria-label.
+      const label = DICTATION_ERROR_LABEL[event.code]
+      return {
+        ...common,
+        shape: 'message',
+        width: messageWidth(label),
+        height: PILL.height,
+        tone: 'error',
+        glyph: 'warning',
+        label,
+      }
+    }
+  }
+}
+
+/** The error pill's width: its label, its glyph and padding, within bounds. */
+export function messageWidth(label: string): number {
+  const measured = Math.round(PILL.messagePadding + label.length * PILL.messageCharWidth)
+  return Math.min(PILL.messageMaxWidth, Math.max(PILL.messageMinWidth, measured))
+}
+
+/**
+ * The hands-free timer's text: `0:07`, `1:42`, `12:05`. Tabular figures in
+ * the renderer keep it from jittering as the seconds tick.
+ */
+export function formatElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+// ---------------------------------------------------------------------------
+// The start-up rehearsal
+// ---------------------------------------------------------------------------
+
+/**
+ * The pill's invisible rehearsal at start-up (PLAN §2.1 "warm start").
+ *
+ * Measured, not supposed (September): the first dictation after an install, an
+ * Electron upgrade or a macOS update dropped 150–600 ms of frames several
+ * times over, because every drawing the pill makes needs a GPU pipeline
+ * compiled on first use and the compile lands on the GPU process's main thread
+ * mid-morph. Compiled pipelines are cached machine-wide, so it is strictly a
+ * first-impression problem — exactly the dictation a new user judges the app
+ * by, and exactly what a redesign full of new drawings brings back.
+ *
+ * So as soon as the Bar mounts it plays every state once, over the resting
+ * pill, at an opacity nobody can see.
+ */
+export const WARMUP = {
+  /** After mount, so the resting pill's own first paint is never delayed. */
+  delayMs: 400,
+  /**
+   * Faint enough to be invisible over any wallpaper, and not zero: the
+   * compositor skips a fully transparent layer entirely, so nothing would be
+   * rasterised and nothing compiled.
+   */
+  opacity: 0.02,
+  /** Long enough for each drawing to be rasterised a few times; no longer. */
+  stepMs: 220,
+} as const
+
+/** The states the rehearsal plays, in order, each held for `WARMUP.stepMs`. */
+export function warmupSequence(): ReadonlyArray<{ event: DictationEvent; ms: number }> {
+  const ms = WARMUP.stepMs
+  return [
+    // Hands-free, so the badge and the timer are rehearsed with the spectrum
+    // and the lit rim.
+    { event: { state: 'listening', handsFree: true, level: 0.6, command: false }, ms },
+    { event: { state: 'listening', handsFree: false, level: 0.6, command: true }, ms },
+    { event: { state: 'processing', stage: 'transcribing', command: false }, ms },
+    { event: { state: 'processing', stage: 'polishing', command: false }, ms },
+    { event: { state: 'inserted', charCount: 1, method: 'paste' }, ms },
+    { event: { state: 'error', code: 'no-speech', message: 'rehearsal' }, ms },
+    // Back to rest, so the departures — the ✓ and the light fading — are
+    // rehearsed too.
+    { event: { state: 'idle' }, ms },
+  ]
 }
 
 /** ~6.2 px per character at 11 px type, plus padding and the warning glyph. */

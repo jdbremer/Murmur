@@ -124,6 +124,8 @@ export interface MurmurApi {
   readonly bar: {
     /** Take the window out of click-through while the pointer is on the pill. */
     setPointerRegion(region: Msg<'bar.pointerRegion'>): void
+    /** The start-up rehearsal is over; the window may be hidden again. */
+    warmedUp(): void
   }
 
   readonly models: {

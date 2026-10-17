@@ -1,4 +1,4 @@
-import { CheckPulse } from './BarCanvas'
+import { CheckPulse } from './CheckPulse'
 import { NubCanvas } from './NubCanvas'
 import { StatusDot } from './parts'
 import type { BarCorner } from '@murmur/shared'

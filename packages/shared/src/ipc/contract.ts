@@ -897,6 +897,13 @@ export const messageContract = {
    * inside the capsule (PLAN §2.1 "click-through everywhere except the pill").
    */
   'bar.pointerRegion': z.object({ interactive: z.boolean() }),
+  /**
+   * The Bar has finished its invisible start-up rehearsal (PLAN §2.1 "warm
+   * start"): every drawing the pill can make has been rasterised once, so the
+   * GPU's shader pipelines are compiled before the first real key press. Main
+   * may hide the window again if the visibility mode wants it hidden.
+   */
+  'bar.warmedUp': z.object({}),
   /** The capture renderer's view of the available microphones. */
   'audio.devices': AudioDeviceListSchema,
 } as const satisfies Record<string, z.ZodType>

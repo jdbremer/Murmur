@@ -31,6 +31,7 @@ body {
 }
 
 .bar-pill,
+.pill,
 .nub-orb,
 .nub-tray {
   pointer-events: auto;
@@ -39,6 +40,8 @@ body {
 /* Nothing in the Bar is selectable or draggable — it is chrome, not content. */
 .bar-pill,
 .bar-pill *,
+.pill,
+.pill *,
 .nub-orb,
 .nub-orb *,
 .nub-tray,
@@ -66,6 +69,17 @@ body {
 
 .bar-stage[data-leaving='true'] {
   animation: bar-sink 170ms cubic-bezier(0.4, 0, 1, 1) both;
+  pointer-events: none;
+}
+
+.bar-stage[data-away='true'] {
+  /* `none`, so returning to `bar-rise` restarts the entrance from frame one. */
+  animation: none;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.bar-stage[data-away='true'] .pill {
   pointer-events: none;
 }
 
@@ -305,84 +319,6 @@ body {
 }
 
 /*
- * The pill's ambient halo — the desktop-light behind the capsule, and the
- * twin of `.nub-halo` below.
- *
- * **`position: absolute` is the load-bearing line.** Without it this span is a
- * static flex item in the pill's row, so it claims horizontal space of its own
- * and shoves the capsule sideways for exactly as long as a halo state lasts —
- * which is why the pill visibly jumped off-centre the moment you started
- * speaking, with the wash left behind on the empty side. It looked like the
- * *pill* had moved; nothing had moved but the flex line it sits on.
- *
- * Centred with `left: 50%` and a translate, and the translate is repeated in
- * every keyframe below. That duplication is deliberate: an animation's
- * `transform` replaces the base one outright, so a breathing halo centred by
- * transform alone would jump half its width sideways the moment it started —
- * the same trap the start/stop ring hit (see Bar.tsx).
- *
- * `left: 0; right: 0; margin-inline: auto` is the tidier-looking centring and
- * is *wrong here*: this row shrink-wraps the capsule, so the halo is far wider
- * than its containing block, and an over-constrained auto margin resolves to
- * zero and left-aligns. Measured, it sat 58 px right of the pill.
- *
- * Painted behind the capsule by DOM order — both are positioned with
- * `z-index: auto`, and this one comes first.
- */
-.bar-halo {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  border-radius: 9999px;
-  filter: blur(14px);
-  pointer-events: none;
-  opacity: 0.5;
-}
-
-/*
- * While listening, the wash brightens with the voice rather than breathing on
- * a 2600 ms timer of its own. A halo pulsing to its own clock is motion that
- * means nothing — it kept moving through silences, and against a meter that
- * was also moving it read as two unrelated animations sharing a corner. The
- * renderer writes `--bar-voice` (0..1) each frame; the floor keeps the light
- * present when nobody is speaking.
- */
-.bar-halo[data-live='true'] {
-  opacity: calc(0.26 + 0.44 * var(--bar-voice, 0));
-  transition: opacity 90ms linear;
-}
-
-.bar-halo[data-flash='true'] {
-  /* Must land inside the 900 ms `inserted` hold — same budget as the nub's. */
-  animation: bar-halo-flash 700ms ease-out both;
-}
-
-@keyframes bar-halo-breathe {
-  0%,
-  100% {
-    opacity: 0.32;
-    /* The centring translate must be restated — see .bar-halo. */
-    transform: translateX(-50%) scale(1);
-  }
-  50% {
-    opacity: 0.56;
-    transform: translateX(-50%) scale(1.05);
-  }
-}
-
-@keyframes bar-halo-flash {
-  0% {
-    opacity: 0;
-  }
-  18% {
-    opacity: 0.8;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-
-/*
  * The corner halo — the pill's desktop-light, bent around a corner. Blurred
  * once, statically; only opacity and scale ever animate.
  */
@@ -399,7 +335,7 @@ body {
 }
 
 .nub-halo[data-flash='true'] {
-  /* Must land inside the 900 ms `inserted` hold — see .bar-halo's flash. */
+  /* Must land inside the 900 ms `inserted` hold — the same budget as the pill's ✓. */
   animation: nub-halo-flash 700ms ease-out both;
 }
 
@@ -440,12 +376,10 @@ body {
  * CSS animation is otherwise a matter of forcing a reflow at exactly the right
  * moment.
  */
-.bar-flourish,
 .nub-flourish {
   animation: flourish-bloom 420ms cubic-bezier(0.16, 0.9, 0.3, 1) both;
 }
 
-.bar-flourish[data-kind='stop'],
 .nub-flourish[data-kind='stop'] {
   animation: flourish-collapse 340ms cubic-bezier(0.32, 0, 0.2, 1) both;
 }
@@ -506,6 +440,406 @@ body {
   }
 }
 
+/*
+ * ===========================================================================
+ * The pill — Island (Pill.tsx, PILL in visual.ts)
+ * ===========================================================================
+ *
+ * Every per-frame number (size, shake, the bloom's scale and brightness) is
+ * written by the engine in Pill.tsx. This file owns the *material* and the
+ * one-shot transitions between states: glyphs, words, the ✓ drawing itself.
+ *
+ * The compositor rule from the last pass still holds: nothing here animates
+ * `filter`, and the two turning lights are transform animations on layers
+ * that were rasterised once. The bloom is soft because of a radial *mask*,
+ * not a blur — a blurred layer that is also being scaled re-runs the blur on
+ * every frame.
+ */
+
+.pill-anchor {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  isolation: isolate;
+  transition: opacity 160ms ease-out;
+}
+
+/* Out of the way while the hover buttons are up, but still laid out. */
+.pill-anchor[data-faded='true'] {
+  opacity: 0;
+}
+
+.pill-anchor[data-faded='true'] .pill {
+  pointer-events: none;
+}
+
+.pill {
+  position: relative;
+  overflow: hidden;
+  border-radius: 9999px;
+  /* The engine owns the live size; this is only the very first paint. */
+  width: 40px;
+  height: 8px;
+  color: #fff;
+  background: #000;
+  /*
+   * Dark: a half-pixel hairline is all the separation black needs from a
+   * dark wallpaper. No drop shadow — on a transparent window a blur has
+   * nothing to fall on but the user's own work.
+   */
+  box-shadow:
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.16),
+    0 1px 1px rgba(0, 0, 0, 0.3);
+}
+
+/*
+ * Light: the same black, now seated with a tight contact shadow so it sits
+ * *on* a white window rather than looking printed into it. Ten pixels of
+ * blur, not forty — the old pill's wide shadow was measured as a grey haze
+ * around the capsule on white.
+ */
+@media (prefers-color-scheme: light) {
+  .pill {
+    box-shadow:
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.1),
+      0 1px 2px rgba(0, 0, 0, 0.24),
+      0 3px 10px rgba(0, 0, 0, 0.14);
+  }
+}
+
+/*
+ * The listening rim: a 1.25 px ring cut out of a turning conic gradient.
+ * The ring is a mask on the outer span; the gradient inside it is a fixed
+ * disc that only rotates, so the colour travels round the edge
+ * without a repaint.
+ */
+.pill-rim {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.25px;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 320ms ease-out;
+}
+
+.pill-rim-iri {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  /* PILL.rimDisc */
+  width: 156px;
+  height: 156px;
+  margin: -78px 0 0 -78px;
+  border-radius: 50%;
+}
+
+/*
+ * The bloom: the rim's light falling on the desktop behind the pill. A fixed
+ * small disc, centred on the anchor's bottom edge; the engine translates it
+ * up to the capsule's centre and scales it to the capsule's size.
+ */
+.pill-bloom {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  /* PILL.bloomDisc */
+  width: 120px;
+  height: 120px;
+  margin: 0 0 -60px -60px;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.pill-bloom-iri,
+.pill-bloom-tint {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  /* Fully transparent at the disc's edge, so no scale can show a rim. */
+  -webkit-mask-image: radial-gradient(
+    closest-side,
+    #000 22%,
+    rgba(0, 0, 0, 0.55) 52%,
+    rgba(0, 0, 0, 0.16) 76%,
+    transparent 100%
+  );
+  mask-image: radial-gradient(
+    closest-side,
+    #000 22%,
+    rgba(0, 0, 0, 0.55) 52%,
+    rgba(0, 0, 0, 0.16) 76%,
+    transparent 100%
+  );
+}
+
+.pill-bloom-iri {
+  transition: opacity 280ms ease-out;
+}
+
+.pill-bloom[data-tone] .pill-bloom-iri {
+  opacity: 0;
+}
+
+.pill-bloom-tint {
+  opacity: 0;
+  transition: opacity 300ms ease-out;
+}
+
+/* The ✓: one green flash, landing well inside the 900 ms hold. */
+.pill-bloom[data-tone='success'] .pill-bloom-tint {
+  background: #30d158;
+  animation: pill-flash 760ms ease-out both;
+}
+
+/* An error smoulders, steady, for as long as its label is up. */
+.pill-bloom[data-tone='error'] .pill-bloom-tint {
+  background: #ff453a;
+  opacity: 0.42;
+}
+
+@keyframes pill-flash {
+  0% {
+    opacity: 0;
+  }
+  22% {
+    opacity: 0.8;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.pill-canvas {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  display: block;
+  pointer-events: none;
+  transition: transform 380ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+/*
+ * Hands-free: the timer on the right is wider than the badge on the left, so
+ * the spectrum steps over to sit centred *between* them rather than on the
+ * capsule — otherwise its last bar crowds the seconds.
+ */
+.pill[data-timer='true'] .pill-canvas {
+  transform: translateX(-6px);
+}
+
+/* Glyphs: grow in from 60 % with a little spring, fade out flat. */
+.pill-glyph {
+  position: absolute;
+  inset: 0;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0;
+  transform: scale(0.6);
+  transition:
+    opacity 160ms ease-out,
+    transform 380ms cubic-bezier(0.2, 1.45, 0.4, 1);
+}
+
+.pill-glyph[data-on='true'] {
+  opacity: 1;
+  transform: none;
+}
+
+/* Polishing's sparkle turns and breathes while the model works. */
+.pill-glyph[data-kind='sparkle'][data-on='true'] {
+  animation: pill-twinkle 1.6s ease-in-out infinite;
+}
+
+@keyframes pill-twinkle {
+  0%,
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+  50% {
+    transform: scale(0.76) rotate(45deg);
+  }
+}
+
+/* Hands-free / command mark, pinned to the leading edge. */
+.pill-badge {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  margin-top: -7px;
+  pointer-events: none;
+}
+
+.pill-timer {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  margin-top: -6px;
+  font:
+    600 11px/12px -apple-system,
+    BlinkMacSystemFont,
+    'SF Pro Text',
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  color: rgba(255, 255, 255, 0.62);
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+
+.pill-timer[data-on='true'] {
+  opacity: 1;
+}
+
+.pill[data-recording='true'] .pill-timer {
+  right: 24px;
+}
+
+/* A glyph and a word, centred together: "✦ Polishing", "⚠ Didn't catch that". */
+.pill-row {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.pill-slot {
+  position: relative;
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.pill-label {
+  font:
+    600 12.5px/1 -apple-system,
+    BlinkMacSystemFont,
+    'SF Pro Text',
+    sans-serif;
+  letter-spacing: -0.01em;
+  color: rgba(255, 255, 255, 0.66);
+  opacity: 0;
+  transform: translateY(3px);
+  transition:
+    opacity 180ms ease-out,
+    transform 320ms cubic-bezier(0.2, 1, 0.3, 1);
+}
+
+.pill-label[data-on='true'] {
+  opacity: 1;
+  transform: none;
+}
+
+/* An error has to be read, so it gets the full white. */
+.pill[data-shape='message'] .pill-label {
+  color: rgba(255, 255, 255, 0.94);
+}
+
+/* The step's word shimmers while the work is under way. */
+.pill-label[data-shimmer='true'] {
+  background: linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.5) 0 34%,
+      #fff 50%,
+      rgba(255, 255, 255, 0.5) 66% 100%
+    )
+    0 0 / 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: pill-shimmer 1.6s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+@keyframes pill-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+
+/* The ✓ draws itself tip to tail as the capsule closes into a circle. */
+.pill-check {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 17px;
+  height: 17px;
+  margin: -8.5px 0 0 -8.5px;
+  fill: none;
+  stroke: #30d158;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+
+.pill-check path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  /* Reset only once the fade-out has hidden it. */
+  transition: stroke-dashoffset 0s linear 160ms;
+}
+
+.pill-check[data-on='true'] {
+  opacity: 1;
+}
+
+.pill-check[data-on='true'] path {
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset 300ms cubic-bezier(0.3, 0.9, 0.4, 1) 90ms;
+}
+
+/*
+ * A meeting is recording: a steady red light. Centred in the resting pill,
+ * which grows just enough to hold it; at the trailing edge while dictating.
+ */
+.pill-rec {
+  position: absolute;
+  top: 50%;
+  right: 11px;
+  width: 5px;
+  height: 5px;
+  margin-top: -2.5px;
+  border-radius: 9999px;
+  background: #ff453a;
+  box-shadow: 0 0 6px rgba(255, 69, 58, 0.8);
+}
+
+.pill[data-shape='rest'] .pill-rec {
+  right: auto;
+  left: 50%;
+  margin-left: -2.5px;
+}
+
+.bar-warmup {
+  pointer-events: none;
+}
+
+.bar-warmup * {
+  pointer-events: none !important;
+}
+
 /* Reduce Motion: no travel, no scaling, no blur, nothing breathing — every
    choreographed entrance collapses to a plain crossfade (PLAN §15.5). */
 @media (prefers-reduced-motion: reduce) {
@@ -521,6 +855,10 @@ body {
   .bar-stage[data-leaving='true'],
   .bar-cluster[data-leaving='true'] {
     animation-direction: reverse;
+  }
+
+  .bar-stage[data-away='true'] {
+    animation: none;
   }
 
   .bar-cluster {
@@ -545,12 +883,6 @@ body {
   .bar-chip:hover,
   .bar-chip:active {
     transform: none;
-  }
-
-  .bar-halo,
-  .bar-halo[data-live='true'],
-  .bar-halo[data-flash='true'] {
-    animation: none;
   }
 
   .nub-aurora {
@@ -578,7 +910,6 @@ body {
     animation-direction: reverse;
   }
 
-  .bar-flourish,
   .nub-flourish {
     animation: none;
     opacity: 0;
@@ -586,6 +917,26 @@ body {
 
   .bar-check-draw {
     animation: none;
+  }
+
+  /* The pill: geometry already snaps (Pill.tsx); here the rest goes still. */
+  .pill-glyph,
+  .pill-label {
+    transition: opacity 120ms linear;
+  }
+
+  .pill-glyph[data-kind='sparkle'][data-on='true'] {
+    animation: none;
+  }
+
+  .pill-bloom[data-tone='success'] .pill-bloom-tint {
+    animation: none;
+    opacity: 0.5;
+  }
+
+  .pill-check path,
+  .pill-check[data-on='true'] path {
+    transition: none;
   }
 
   .bar-dot-pulse {

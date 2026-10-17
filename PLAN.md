@@ -44,23 +44,28 @@ The signature element: a small dark capsule floating at the bottom-center of the
 **Geometry & look**
 
 - Anchored bottom-center of the display containing the focused window, ~10 px above the screen edge; floats above the Dock and full-screen apps (`screen-saver` window level, all Spaces, `visibleOnFullScreen`).
-- Idle: a ~44 × 8 px sliver with a clearly visible outline (`rgba(255,255,255,0.32)`) over a translucent near-black fill — at rest the ring *is* the pill, as in the reference product. It is an indicator, not a control; active states grow to ~12 px, which is enough for the waveform. No backdrop-filter anywhere on this window: in a transparent Electron window it can only sample the window's own (empty) content, so it costs GPU per frame and shows nothing — the glass look comes from gradient sheen layers and a five-layer shadow stack instead.
-- **Waking, not swapping.** The active capsule is the resting sliver a little larger, never a different object: it stays translucent (0.80, against the sliver's 0.60), keeps a bright hairline rim, and grows by four pixels rather than ten. The first cut expanded to 148 × 18 with a near-opaque fill and 28 dense bars, and the change of *material* is what made it read as a second widget arriving on top of the first.
-- **One size for the whole of the work.** Listening, transcribing and inserting are all 84 × 12. They were 104, 92 and 84, so a two-second dictation resized the capsule four times before it collapsed — each step defensible alone, the sum a pill that fidgeted while you were trying to think. It grows once, holds still, collapses once; only the ✓ is smaller, because by then the work is done.
-- **Only the voice moves.** The governing rule for motion. The listening state is a *wave*, not a bar meter: one line, pinned to the centreline at both ends by a half-sine envelope so it emerges from the glass rather than being clipped by it, drifting on a long (~2.6 s) period with a quieter second harmonic riding at its own rate so the crests never repeat into a test signal. At silence every offset is exactly zero — a flat hairline, perfectly still — so a quiet moment mid-dictation costs no motion at all. Bars came first and were the wrong shape: twelve hard-edged rectangles jittering inside a 12 px capsule read as *activity*, when the capsule at rest is a single hairline and a line that bends is the same object moving. The halo's brightness is driven by the live microphone level rather than breathing on a 2.6 s timer of its own. The morph is a pure decelerate, not the overshooting spring it was. Start and stop are the capsule's own rim catching the light, not a ring detaching and flying outward. Before this, six things animated at once during one dictation and none of them meant anything.
-- Visibility modes matching Flow: **Show while dictating** (default) · Always show · Hidden (hotkey still works).
-- Every state change animates width/opacity over ~180 ms on a pure decelerate — the pill morphs, never jumps or reflows, and never springs past its size and settles back.
+- **Island (the October 2026 redesign).** A true-black capsule that moves like an object and says what it is doing — the Dynamic Island's grammar, lit by the Apple Intelligence edge light only while it can hear you. The previous translucent 84 × 12 hairline drew the same white line for every working state, so transcribing and polishing were indistinguishable, and its material ignored the Mac's appearance. Geometry, timing and colour live in `PILL` (`renderer/bar/visual.ts`); the reasoning behind each number is next to it.
+- **Black in both appearances.** It reads as part of the machine, not as a window, and black holds its contrast over any wallpaper and any document. Dark mode adds a half-pixel hairline; light mode a tight contact shadow (10 px of blur, never the wide shadow that hazed the old pill on white). No backdrop-filter: in a transparent Electron window it can only sample the window's own (empty) content.
+- Idle: a still 40 × 8 sliver — an indicator, not a control. A meeting recording grows it just enough to hold a steady red light.
+- **One size for the whole of the work.** Listening, transcribing, polishing and inserting are all 144 × 28. It grows once, holds still, collapses once; only the ✓ (a 30 px circle) and an error (sized to its short label) differ.
+- **Springs, not curves.** Size, position and the light's brightness are springs (`renderer/bar/spring.ts`, SwiftUI's response / damping-fraction parameters) that keep their velocity across a change of target, so a morph interrupted by the next state bends instead of restarting. Morph: response 0.46 s, damping 0.74 — one soft overshoot. An error shakes sideways like a wrong password.
+- **One flourish, and only while listening.** An iridescent rim and a bloom of the same light on the desktop behind the capsule, brightening with the voice; the moment the key comes up the light goes out. Both are conic gradients rasterised once and only turned, scaled and faded by the compositor; the bloom is soft from a radial mask, never an animated blur. The window hangs 24 px lower than before (`BAR_FLOOR`) and the pill stands 24 px up inside it, so the light fades out on the desktop instead of being cut off by the window edge.
+- **Nothing moves at rest.** The frame loop runs only while something is moving, and stops; idle schedules no frames and runs no animations. The light layers rest at 0.2 % opacity rather than zero so their tiles stay rasterised — at zero, the first listening frame paid for rasterising them.
+- **Warm start.** On launch the Bar plays every state once at 2 % opacity (`WARMUP`), so the GPU pipelines each drawing needs are compiled before the first real key press (the September measurement: 150–600 ms stalls per new drawing on a cold Metal cache). In show-while-dictating mode main lends a fully transparent window for it (`WindowManager.beginBarWarmup`).
+- Visibility modes matching Flow: **Show while dictating** · Always show (default) · Hidden (hotkey still works).
 
 **States**
 
 | State | Visual | Trigger |
 |---|---|---|
-| Idle | small capsule, dim dots | per visibility mode |
-| Listening | expands to ~84 px; one continuous line that bends with live mic amplitude at 60 fps, white-on-dark. Silence is a dead-flat hairline — the resting sliver itself — so the pill appears to wake rather than be replaced | hotkey down |
-| Hands-free | same + small persistent indicator dot for the latched mode | double-tap hotkey (exit: tap again or Esc) |
-| Processing | bars collapse into a left→right shimmer sweep | hotkey up |
-| Inserted | quick ✓ pulse, then contracts to idle or hides | text injected |
-| Error | warm-red tint, pill expands to fit a short message ("Didn't catch that", "Mic in use", "Secure field — can't type here"), auto-dismiss ~2.5 s | failure |
+| Idle | still black sliver | per visibility mode |
+| Listening | 144 × 28; eleven rounded bars, tallest in the middle, following the live mic level at 60 fps. Silence is a still row of dots. Iridescent rim + desktop bloom | hotkey down |
+| Hands-free | same + green latch glyph at the leading edge and a running timer (`0:07`) | double-tap hotkey (exit: tap again or Esc) |
+| Command mode | same + blue pen glyph; processing reads "Editing" | selection + hotkey |
+| Transcribing | the light goes out; the bars sit down as dots with a ripple running through them | hotkey up |
+| Polishing | a turning sparkle and the word "Polishing", shimmering | polish starts |
+| Inserted | the capsule closes into a circle around a ✓ that draws itself, with one green wash on the desktop | text injected |
+| Error | widens to a short label with a warning glyph, shakes once, smoulders red, auto-dismiss ~2.5 s | failure |
 
 **Sound**
 
