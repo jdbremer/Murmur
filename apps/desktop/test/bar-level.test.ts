@@ -2,19 +2,14 @@ import { describe, expect, it } from 'vitest'
 
 import {
   ATTACK_MS,
-  BAR_INTERVAL_MS,
-  barHeights,
-  CHECK_PEAK_SCALE,
-  CHECK_START_SCALE,
-  checkPulseScale,
   DECAY_MS,
   LevelEnvelope,
-  shimmerPosition,
+  rayAngle,
+  rayReach,
   rippleRise,
   spectrumHeight,
-  WaveformHistory,
 } from '../src/renderer/bar/level'
-import { BAR, PILL } from '../src/renderer/bar/visual'
+import { NUB, PILL } from '../src/renderer/bar/visual'
 
 describe('LevelEnvelope', () => {
   it('starts silent', () => {
@@ -74,113 +69,6 @@ describe('LevelEnvelope', () => {
     envelope.push(1)
     expect(envelope.advance(0)).toBe(0.25)
     expect(envelope.advance(-16)).toBe(0.25)
-  })
-})
-
-describe('WaveformHistory', () => {
-  it('holds one bar per waveform column', () => {
-    expect(new WaveformHistory().size).toBe(BAR.waveformBars)
-    expect(new WaveformHistory().values()).toHaveLength(BAR.waveformBars)
-  })
-
-  it('scrolls: the newest sample is last', () => {
-    const history = new WaveformHistory(4, 10)
-    history.push(0.1)
-    history.push(0.2)
-    expect(history.values()).toEqual([0, 0, 0.1, 0.2])
-  })
-
-  it('appends one bar per interval, not per animation frame', () => {
-    const history = new WaveformHistory(8, BAR_INTERVAL_MS)
-    // Six 60 fps frames ≈ 100 ms ≈ three 30 Hz intervals.
-    let pushed = 0
-    for (let index = 0; index < 6; index += 1) pushed += history.advance(16.7, 0.5)
-    expect(pushed).toBe(3)
-  })
-
-  it('fills a stall rather than teleporting', () => {
-    const history = new WaveformHistory(4, 10)
-    expect(history.advance(35, 1)).toBe(3)
-    expect(history.values()).toEqual([0, 1, 1, 1])
-  })
-
-  it('never spins on a very long stall', () => {
-    const history = new WaveformHistory(4, 10)
-    expect(history.advance(10_000, 1)).toBe(4)
-    expect(history.values()).toEqual([1, 1, 1, 1])
-  })
-
-  it('resets to silence', () => {
-    const history = new WaveformHistory(3, 10)
-    history.push(1)
-    history.reset()
-    expect(history.values()).toEqual([0, 0, 0])
-  })
-})
-
-describe('barHeights', () => {
-  it('maps silence to the minimum and full scale to the maximum', () => {
-    const silent = barHeights([0, 0, 0])
-    expect(silent.every((height) => height === BAR.waveformMinHeight)).toBe(true)
-
-    const loud = barHeights([1, 1, 1])
-    expect(Math.max(...loud)).toBeCloseTo(BAR.waveformMaxHeight, 5)
-  })
-
-  it('tapers the edges so the waveform fades into the capsule', () => {
-    const heights = barHeights(Array.from({ length: 9 }, () => 1))
-    const first = heights[0] ?? 0
-    const middle = heights[4] ?? 0
-    expect(first).toBeLessThan(middle)
-  })
-
-  it('stays inside the capsule at every level', () => {
-    for (const level of [0, 0.2, 0.5, 0.9, 1]) {
-      for (const height of barHeights(Array.from({ length: 28 }, () => level))) {
-        expect(height).toBeGreaterThanOrEqual(BAR.waveformMinHeight)
-        expect(height).toBeLessThanOrEqual(BAR.waveformMaxHeight)
-      }
-    }
-  })
-
-  it('is monotonic in level', () => {
-    const quiet = barHeights([0.2])[0] ?? 0
-    const loud = barHeights([0.8])[0] ?? 0
-    expect(loud).toBeGreaterThan(quiet)
-  })
-})
-
-describe('shimmerPosition', () => {
-  it('sweeps left to right and repeats', () => {
-    const start = shimmerPosition(0, 1000)
-    const middle = shimmerPosition(500, 1000)
-    expect(start).toBeLessThan(middle)
-    expect(shimmerPosition(1000, 1000)).toBeCloseTo(start, 6)
-  })
-
-  it('enters and leaves off the ends of the pill', () => {
-    expect(shimmerPosition(0, 1000)).toBeLessThan(0)
-    expect(shimmerPosition(999, 1000)).toBeGreaterThan(1)
-  })
-})
-
-describe('checkPulseScale', () => {
-  it('starts small, overshoots, and settles at 1', () => {
-    expect(checkPulseScale(0)).toBe(CHECK_START_SCALE)
-    expect(checkPulseScale(320)).toBe(1)
-    expect(checkPulseScale(1000)).toBe(1)
-    const peak = Math.max(...Array.from({ length: 33 }, (_, i) => checkPulseScale(i * 10)))
-    expect(peak).toBeGreaterThan(1)
-    expect(peak).toBeLessThanOrEqual(CHECK_PEAK_SCALE)
-  })
-
-  it('grows monotonically into the peak', () => {
-    let previous = 0
-    for (let ms = 0; ms <= 128; ms += 16) {
-      const scale = checkPulseScale(ms)
-      expect(scale).toBeGreaterThanOrEqual(previous)
-      previous = scale
-    }
   })
 })
 
@@ -255,5 +143,51 @@ describe('rippleRise — the transcribing ripple', () => {
     }
     const start = 1000 / PILL.rippleHz / 4 + 1_000 / PILL.rippleHz
     expect(crest(start + 120)).toBeGreaterThan(crest(start))
+  })
+})
+
+describe("rayReach — the corner orb's spectrum, as rays", () => {
+  it('is a dot in silence, exactly as the pill bar is', () => {
+    expect(rayReach(PILL.barMin)).toBe(0)
+    for (let index = 0; index < NUB.rays; index += 1) {
+      expect(rayReach(spectrumHeight(0, index, NUB.rays, 0.9))).toBe(0)
+    }
+  })
+
+  it('reaches its full length at the pill bar’s full height, and no further', () => {
+    expect(rayReach(PILL.barMax)).toBe(NUB.rayMaxLength)
+    expect(rayReach(PILL.barMax * 4)).toBe(NUB.rayMaxLength)
+    expect(rayReach(-10)).toBe(0)
+  })
+
+  it('swells in the middle of the fan, like the pill swells in the middle', () => {
+    const middle = (NUB.rays - 1) / 2
+    const reach = (index: number): number => rayReach(spectrumHeight(0.7, index, NUB.rays, 1))
+    expect(reach(middle)).toBeGreaterThan(reach(0))
+    expect(reach(middle)).toBeGreaterThan(reach(NUB.rays - 1))
+  })
+})
+
+describe('rayAngle — the fan', () => {
+  const degrees = (radians: number): number => (radians * 180) / Math.PI
+
+  it('spans the fan from the bottom edge up the side', () => {
+    expect(degrees(rayAngle(0))).toBeCloseTo(NUB.spanStartDegrees, 9)
+    expect(degrees(rayAngle(NUB.rays - 1))).toBeCloseTo(NUB.spanEndDegrees, 9)
+  })
+
+  it('is symmetric about the diagonal, so mirroring it for the other corner is invisible', () => {
+    for (let index = 0; index < NUB.rays; index += 1) {
+      const mirrored = rayAngle(NUB.rays - 1 - index)
+      expect(degrees(rayAngle(index)) + degrees(mirrored)).toBeCloseTo(90, 9)
+    }
+  })
+
+  it('keeps the pill’s gap between neighbouring dots', () => {
+    // Where the rays start is where they are closest: the arc between two
+    // neighbouring dots' centres, less a dot, must leave a gap you can see.
+    const step = rayAngle(1) - rayAngle(0)
+    const gap = NUB.fanRadius * step - NUB.rayWidth
+    expect(gap).toBeGreaterThanOrEqual(2)
   })
 })

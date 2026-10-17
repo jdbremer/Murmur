@@ -32,8 +32,7 @@ body {
 
 .bar-pill,
 .pill,
-.nub-orb,
-.nub-tray {
+.nub-orb {
   pointer-events: auto;
 }
 
@@ -44,8 +43,7 @@ body {
 .pill *,
 .nub-orb,
 .nub-orb *,
-.nub-tray,
-.nub-tray * {
+.nub-tray {
   user-select: none;
   -webkit-user-drag: none;
 }
@@ -188,25 +186,6 @@ body {
 }
 
 /*
- * The ✓ draws itself tip-to-tail as the pulse lands — the tick being *made*
- * rather than switched on. Base dash offset is 0, so with the animation
- * removed (Reduce Motion) the full check simply appears.
- */
-.bar-check-draw {
-  stroke-dasharray: 1;
-  animation: bar-check-draw 260ms cubic-bezier(0.3, 0.9, 0.4, 1) both;
-}
-
-@keyframes bar-check-draw {
-  from {
-    stroke-dashoffset: 1;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
-/*
  * The corner orb's entrance and exit.
  *
  * It scales out of the screen corner itself rather than rising off the bottom
@@ -231,6 +210,21 @@ body {
 }
 
 .nub-stage[data-leaving='true'] {
+  pointer-events: none;
+}
+
+/* Away: kept, invisible and inert, as the pill's stage is. */
+.nub-stage[data-away='true'] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.nub-stage[data-away='true'] .nub-anchor {
+  /* `none`, so returning restarts the entrance from frame one. */
+  animation: none;
+}
+
+.nub-stage[data-away='true'] .nub-orb {
   pointer-events: none;
 }
 
@@ -259,185 +253,6 @@ body {
 
 .bar-cluster[data-anchor='right'] {
   transform-origin: 100% 100%;
-}
-
-/*
- * The orb's aurora core — a conic band of indigo-violet light revolving
- * around the screen corner, clipped by the disc.
- *
- * Spun by the compositor: the element is a fixed-size square (Nub.tsx sizes it
- * to the orb's maximum, so the orb's morph never resizes it) and only its
- * `transform` animates. Brightness is driven per-frame from the microphone
- * level by Nub.tsx, writing `opacity` — the other free property. Nothing here
- * repaints; the light just turns.
- *
- * Two speeds: listening revolves with intent; processing coasts, the machine
- * thinking rather than hearing. The entrance is a one-shot fade layered onto
- * the spin — `backwards` so the light comes up rather than popping on.
- */
-.nub-aurora {
-  background: conic-gradient(
-    from 200deg,
-    rgba(129, 140, 248, 0) 0deg,
-    rgba(129, 140, 248, 0.6) 80deg,
-    rgba(192, 132, 252, 0.5) 150deg,
-    rgba(96, 165, 250, 0.55) 230deg,
-    rgba(129, 140, 248, 0) 360deg
-  );
-  animation:
-    nub-aurora-spin 7s linear infinite,
-    nub-aurora-in 320ms ease-out backwards;
-  will-change: transform;
-}
-
-/* The revolution mirrors with the corner, so the light always rises from the
-   screen edge and sets into the panel. */
-.nub-stage[data-corner='bottomRight'] .nub-aurora {
-  animation-direction: reverse, normal;
-}
-
-/* Processing: the machine is thinking, not hearing — the light coasts. */
-.nub-orb[data-shape='shimmer'] .nub-aurora {
-  animation-duration: 14s, 320ms;
-}
-
-@keyframes nub-aurora-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes nub-aurora-in {
-  from {
-    opacity: 0;
-  }
-}
-
-/* The voice-lit rim: opacity is written per frame, this just smooths it. */
-.nub-rim {
-  transition: opacity 90ms linear;
-}
-
-/*
- * The corner halo — the pill's desktop-light, bent around a corner. Blurred
- * once, statically; only opacity and scale ever animate.
- */
-.nub-halo {
-  position: absolute;
-  border-radius: 9999px;
-  filter: blur(14px);
-  pointer-events: none;
-  opacity: 0.55;
-}
-
-.nub-halo[data-live='true'] {
-  animation: nub-halo-breathe 2600ms ease-in-out infinite;
-}
-
-.nub-halo[data-flash='true'] {
-  /* Must land inside the 900 ms `inserted` hold — the same budget as the pill's ✓. */
-  animation: nub-halo-flash 700ms ease-out both;
-}
-
-@keyframes nub-halo-breathe {
-  0%,
-  100% {
-    opacity: 0.4;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.75;
-    transform: scale(1.08);
-  }
-}
-
-@keyframes nub-halo-flash {
-  0% {
-    opacity: 0;
-  }
-  18% {
-    opacity: 0.85;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-
-/*
- * The start / stop flourish (settings: `barFlourish`).
- *
- * One ring, two directions. Starting, it blooms outward past the shape and
- * fades — the visual equivalent of the start chime, and the only confirmation
- * available to someone who is looking at the app they are dictating into rather
- * than at the pill. Stopping, it falls inward and lands on the shape, which
- * reads as the utterance being gathered up rather than dropped.
- *
- * The element is remounted for each ring (React keys it), because restarting a
- * CSS animation is otherwise a matter of forcing a reflow at exactly the right
- * moment.
- */
-.nub-flourish {
-  animation: flourish-bloom 420ms cubic-bezier(0.16, 0.9, 0.3, 1) both;
-}
-
-.nub-flourish[data-kind='stop'] {
-  animation: flourish-collapse 340ms cubic-bezier(0.32, 0, 0.2, 1) both;
-}
-
-/*
- * Deliberately tight. Two earlier versions threw the ring out to 1.85× and
- * then 1.32×, and both read as a shockwave rather than a punctuation mark —
- * they pulled the eye away from the app being dictated into, which is the one
- * thing this must not do. A hair over the shape's own size is enough: what
- * registers in peripheral vision is that something moved at the edge, not how
- * far it went.
- *
- * The opacity is held up through the middle rather than fading linearly. The
- * growth is front-loaded — that is what makes it read as a push rather than a
- * swell — but pairing an eased scale with an eased fade spent most of the
- * ring's life at an opacity too low to see, so the two curves are separated.
- */
-/*
- * Start / stop now read as the capsule's own rim catching the light, not as a
- * ring detaching and flying outward. Opacity only, no scale: the expanding
- * ring was a second object appearing beside the pill at the exact moment the
- * pill itself was morphing, and two things moving apart at once is what made
- * beginning a dictation feel busy.
- */
-@keyframes flourish-bloom {
-  from {
-    opacity: 0.85;
-  }
-  to {
-    opacity: 0;
-  }
-}
-
-@keyframes flourish-collapse {
-  from {
-    opacity: 0;
-  }
-  40% {
-    opacity: 0.55;
-  }
-  to {
-    opacity: 0;
-  }
-}
-
-/* The hands-free / command-mode status dots breathe gently. */
-.bar-dot-pulse {
-  animation: bar-dot-breathe 2200ms ease-in-out infinite;
-}
-
-@keyframes bar-dot-breathe {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.55;
-  }
 }
 
 /*
@@ -584,7 +399,8 @@ body {
   transition: opacity 280ms ease-out;
 }
 
-.pill-bloom[data-tone] .pill-bloom-iri {
+.pill-bloom[data-tone] .pill-bloom-iri,
+.nub-bloom[data-tone] .pill-bloom-iri {
   opacity: 0;
 }
 
@@ -594,13 +410,15 @@ body {
 }
 
 /* The ✓: one green flash, landing well inside the 900 ms hold. */
-.pill-bloom[data-tone='success'] .pill-bloom-tint {
+.pill-bloom[data-tone='success'] .pill-bloom-tint,
+.nub-bloom[data-tone='success'] .pill-bloom-tint {
   background: #30d158;
   animation: pill-flash 760ms ease-out both;
 }
 
 /* An error smoulders, steady, for as long as its label is up. */
-.pill-bloom[data-tone='error'] .pill-bloom-tint {
+.pill-bloom[data-tone='error'] .pill-bloom-tint,
+.nub-bloom[data-tone='error'] .pill-bloom-tint {
   background: #ff453a;
   opacity: 0.42;
 }
@@ -832,6 +650,171 @@ body {
   margin-left: -2.5px;
 }
 
+/*
+ * ===========================================================================
+ * The corner orb — the Island bent round a corner (Nub.tsx, NUB in visual.ts)
+ * ===========================================================================
+ *
+ * The pill's material and the pill's light; only the geometry is polar. The
+ * engine in Nub.tsx writes the radius, the bloom and the rays. This owns the
+ * material, and borrows the pill's rules for the glyphs, the ✓ and the
+ * bloom's tint, so the two drawings cannot drift apart.
+ */
+
+.nub-orb {
+  position: absolute;
+  overflow: hidden;
+  /* The engine owns the live radius; this is only the very first paint. */
+  width: 22px;
+  height: 22px;
+  color: #fff;
+  background: #000;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.3);
+}
+
+/*
+ * The hairline and the rim: circles centred on the screen corner, twice the
+ * orb's size, clipped by it to the arc. Percentages, so they follow the
+ * radius spring with nothing written per frame.
+ */
+.nub-edge,
+.nub-rim {
+  position: absolute;
+  bottom: -100%;
+  width: 200%;
+  height: 200%;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.nub-edge {
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.16);
+}
+
+/* Light: the pill's contact shadow, seating the black on a white window. */
+@media (prefers-color-scheme: light) {
+  .nub-orb {
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.24),
+      0 3px 10px rgba(0, 0, 0, 0.14);
+  }
+
+  .nub-edge {
+    box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.1);
+  }
+}
+
+/* The listening rim — the pill's 1.25 px ring, cut from a turning conic. */
+.nub-rim {
+  padding: 1.25px;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0;
+  transition: opacity 320ms ease-out;
+}
+
+.nub-rim-iri {
+  position: absolute;
+  /* NUB.rimDisc; placed by Nub.tsx, off-centre (NUB.rimCentre). */
+  width: 80px;
+  height: 80px;
+  border-radius: 50%;
+}
+
+/*
+ * The bloom, centred on the screen corner: a fixed small disc the engine
+ * only scales and fades. Its two layers are the pill's (.pill-bloom-iri /
+ * .pill-bloom-tint above), soft from a radial mask, never a blur.
+ */
+.nub-bloom {
+  position: absolute;
+  /* NUB.bloomDisc */
+  width: 120px;
+  height: 120px;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.nub-canvas {
+  position: absolute;
+  bottom: 0;
+  display: block;
+  pointer-events: none;
+}
+
+.nub-badge,
+.nub-mark {
+  position: absolute;
+  pointer-events: none;
+}
+
+/* The pill's badge glyphs at 10 px, with a stroke still a pixel wide. */
+.nub-badge .pill-glyph {
+  width: 100%;
+  height: 100%;
+  stroke-width: 2.5;
+}
+
+.nub-rec {
+  position: absolute;
+  border-radius: 9999px;
+  background: #ff453a;
+  box-shadow: 0 0 6px rgba(255, 69, 58, 0.8);
+}
+
+/*
+ * The error label, in a capsule of the pill's black above the orb. The anchor
+ * carries the engine's shake; the capsule its own fade-up, the pill label's.
+ */
+.nub-tray-anchor {
+  position: absolute;
+  pointer-events: none;
+}
+
+.nub-tray {
+  max-width: 260px;
+  height: 28px;
+  padding: 0 14px;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: #000;
+  box-shadow:
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.16),
+    0 1px 1px rgba(0, 0, 0, 0.3);
+  font:
+    600 12.5px/28px -apple-system,
+    BlinkMacSystemFont,
+    'SF Pro Text',
+    sans-serif;
+  letter-spacing: -0.01em;
+  color: rgba(255, 255, 255, 0.94);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  opacity: 0;
+  transform: translateY(3px);
+  transition:
+    opacity 180ms ease-out,
+    transform 320ms cubic-bezier(0.2, 1, 0.3, 1);
+}
+
+.nub-tray[data-on='true'] {
+  opacity: 1;
+  transform: none;
+}
+
+@media (prefers-color-scheme: light) {
+  .nub-tray {
+    box-shadow:
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.1),
+      0 1px 2px rgba(0, 0, 0, 0.24),
+      0 3px 10px rgba(0, 0, 0, 0.14);
+  }
+}
+
 .bar-warmup {
   pointer-events: none;
 }
@@ -885,20 +868,6 @@ body {
     transform: none;
   }
 
-  .nub-aurora {
-    animation: nub-aurora-in 120ms linear backwards;
-  }
-
-  .nub-rim {
-    transition: none;
-  }
-
-  .nub-halo,
-  .nub-halo[data-live='true'],
-  .nub-halo[data-flash='true'] {
-    animation: none;
-  }
-
   .nub-anchor,
   .nub-stage[data-leaving='true'] .nub-anchor {
     animation-name: bar-fade;
@@ -910,18 +879,14 @@ body {
     animation-direction: reverse;
   }
 
-  .nub-flourish {
-    animation: none;
-    opacity: 0;
-  }
-
-  .bar-check-draw {
+  .nub-stage[data-away='true'] .nub-anchor {
     animation: none;
   }
 
   /* The pill: geometry already snaps (Pill.tsx); here the rest goes still. */
   .pill-glyph,
-  .pill-label {
+  .pill-label,
+  .nub-tray {
     transition: opacity 120ms linear;
   }
 
@@ -929,7 +894,8 @@ body {
     animation: none;
   }
 
-  .pill-bloom[data-tone='success'] .pill-bloom-tint {
+  .pill-bloom[data-tone='success'] .pill-bloom-tint,
+  .nub-bloom[data-tone='success'] .pill-bloom-tint {
     animation: none;
     opacity: 0.5;
   }
@@ -937,10 +903,6 @@ body {
   .pill-check path,
   .pill-check[data-on='true'] path {
     transition: none;
-  }
-
-  .bar-dot-pulse {
-    animation: none;
   }
 }
 

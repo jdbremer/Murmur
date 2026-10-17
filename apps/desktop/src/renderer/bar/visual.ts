@@ -20,134 +20,13 @@ import {
 // ---------------------------------------------------------------------------
 
 export const BAR = {
-  /**
-   * The resting sliver.
-   *
-   * Much smaller than the 64 x 22 the pill shipped with, and deliberately so:
-   * at rest this is an *indicator*, not a control. It sits over whatever the
-   * user is working in all day, and the less of their screen it occupies the
-   * better. Everything it used to offer is now one hover away, at a size worth
-   * clicking (see {@link CLUSTER}).
-   */
-  idleWidth: 44,
-  idleHeight: 8,
-  /**
-   * Height once there is something to show — a waveform, a shimmer, a ✓.
-   *
-   * 12, against the resting sliver's 8. Half again as tall, no more: this is
-   * still the same hairline capsule, and every pixel of growth is screen the
-   * user is trying to work in.
-   */
-  activeHeight: 12,
-  /**
-   * The error pill is the exception, and has to be: it carries 11 px type, and
-   * type needs vertical room a waveform does not. Sizing it to `activeHeight`
-   * would crop the very message the state exists to deliver.
-   */
-  messageHeight: 20,
-  /**
-   * **One width for the whole of the working part of a dictation** —
-   * listening, transcribing and inserting all measure this.
-   *
-   * The single biggest change to how this reads. Those three states used to be
-   * 104, 92 and 84 px, so a two-second dictation resized the capsule four
-   * times before it collapsed: grow, shrink, shrink, shrink, gone. Each step
-   * was individually defensible ("less to show, so less capsule") and the sum
-   * was a pill that fidgeted while you were trying to think. It now grows
-   * once, holds absolutely still through the work, and collapses once.
-   *
-   * 84 px is sized from the waveform below plus even margins, and is under
-   * twice the resting width.
-   */
-  activeWidth: 84,
-  /**
-   * The ✓ is the one state that *should* differ: the work is over, and a
-   * smaller capsule is how the pill starts getting out of the way.
-   */
-  insertedWidth: 60,
-  /** Error pills size to their message, within these bounds. */
-  errorMinWidth: 180,
-  errorMaxWidth: 300,
-  /** The window is 360 px wide; nothing may exceed it (see windows/bar.ts). */
-  maxWidth: 344,
-  /**
-   * Every state change morphs over this (PLAN §2.1).
-   *
-   * 180, up from 150. The old curve overshot and sprang back, which *reads*
-   * fast however long it lasts; a pure decelerate needs a little longer to
-   * land as a settle rather than a snap. Still well inside the window main
-   * leaves before it retires the Bar.
-   */
-  morphMs: 180,
-  /** How long the ✓ pulse holds — shared with main's window retirement. */
+  /** How long the ✓ holds — shared with main's window retirement. */
   insertedHoldMs: MOMENTARY_HOLD_MS.inserted,
   /** Error auto-dismiss (PLAN §2.1) — likewise shared. */
   errorHoldMs: MOMENTARY_HOLD_MS.error,
-  /**
-   * Discrete bar defaults for the corner orb's rays (which pass their own
-   * min/max) and its waveform history. The pill draws its own spectrum — see
-   * {@link PILL}.
-   */
-  waveformBars: 12,
-  waveformMinHeight: 2,
-  waveformMaxHeight: 7,
-  /** One shimmer sweep across the pill while processing. */
-  shimmerPeriodMs: 1100,
+  /** The pill window is 360 px wide; nothing may exceed it (see windows/bar.ts). */
+  maxWidth: 344,
 } as const
-
-/**
- * Near-black, per PLAN §2.1 — but *translucent*, at 0.80 rather than the 0.94
- * this shipped with.
- *
- * The resting sliver is deliberately see-through (0.60): its whole statement
- * is a drawn ring with the wallpaper dim behind it. Going to 0.94 the instant
- * someone spoke turned that ring into a solid black slab, and no amount of
- * matching the *shape* hides a change of material. At 0.80 the capsule is
- * still dark enough to carry a white waveform over a bright desktop, and still
- * visibly the same glass it was a frame earlier.
- */
-export const BAR_BACKGROUND = 'rgba(18,18,23,0.80)'
-/** Warm red for the error state. */
-export const BAR_ERROR_BACKGROUND = 'rgba(72,20,22,0.95)'
-export const BAR_BORDER = 'rgba(255,255,255,0.10)'
-/**
- * The resting sliver's outline — much brighter than the active border. At rest
- * the capsule is empty and tiny; the outline *is* the pill, exactly as in the
- * reference product, where the idle state reads as a drawn ring rather than a
- * filled blob.
- */
-export const BAR_IDLE_BORDER = 'rgba(255,255,255,0.32)'
-/**
- * The resting sliver's fill — noticeably more translucent than the active
- * capsule. In the reference the idle pill is a drawn ring with the wallpaper
- * dimly visible through it; a solid black blob reads as a hole in the screen.
- */
-export const BAR_IDLE_BACKGROUND = 'rgba(18,18,23,0.60)'
-/**
- * The capsule's edge while it is actually hearing something — brighter, and
- * *cooled* towards the listening glow's indigo rather than plain white, so the
- * rim and the halo read as one light source instead of two coincidences.
- */
-export const BAR_LISTENING_BORDER = 'rgba(190,199,255,0.34)'
-export const BAR_ERROR_BORDER = 'rgba(255,148,132,0.35)'
-/**
- * The capsule's edge treatment — a contact shadow and two inset lights.
- *
- * There is deliberately **no ambient drop shadow left**. This started as five
- * layers, lost `0 18px 44px` for hanging a dark smear under the pill, and then
- * lost `0 4px 10px` for the same reason: measured on the running app, that one
- * layer *was* the haze visible around the capsule on a white background. A
- * blurred shadow over a transparent window is not depth — the window has
- * nothing to cast onto, so it lands directly on whatever the user is reading.
- *
- * What is left cannot smear: a hairline contact shadow that stops the capsule
- * looking pasted on, an inset top light (the glass highlight), and a
- * half-pixel inner ring that reads as the polished edge of the glass. Every
- * one is 1 px or less, so on white there is an edge and nothing more.
- */
-export const BAR_SHADOW =
-  '0 1px 1px rgba(0,0,0,0.22), ' +
-  'inset 0 1px 0 rgba(255,255,255,0.09), inset 0 0 0 0.5px rgba(255,255,255,0.05)'
 
 /**
  * The hover buttons' shadow. A real one, unlike the pill's: they float above
@@ -157,194 +36,47 @@ export const BAR_SHADOW =
  */
 export const CLUSTER_SHADOW = '0 1px 2px rgba(0,0,0,0.28), 0 4px 12px rgba(0,0,0,0.18)'
 
-/**
- * A soft state-coloured rim glow layered onto {@link BAR_SHADOW}: cool while
- * listening, green for the ✓, warm for an error. Transitioned by the renderer,
- * so states bleed into each other instead of snapping.
- */
-export const BAR_GLOW = {
-  listening: '0 0 20px rgba(129,140,248,0.24)',
-  inserted: '0 0 20px rgba(110,231,168,0.26)',
-  error: '0 0 24px rgba(248,113,113,0.28)',
-} as const
-
-/** The start / stop ring's stroke and glow — the listening indigo. */
-export const BAR_FLOURISH_BORDER = 'rgba(129,140,248,0.7)'
-export const BAR_FLOURISH_GLOW = '0 0 14px rgba(129,140,248,0.32)'
-
-/**
- * The ambient halo *behind* the capsule — a blurred radial wash on the desktop
- * itself. {@link BAR_GLOW} hugs the rim; this one falls on the wallpaper
- * around the pill, which is what makes a state change read as light coming on
- * rather than as a div being recoloured. It breathes while listening, flashes
- * once for the ✓, and smoulders steadily for an error.
- */
-export const BAR_HALO = {
-  listening: 'rgba(105,110,245,0.40)',
-  inserted: 'rgba(74,222,128,0.44)',
-  error: 'rgba(248,113,113,0.45)',
-} as const
-
 // ---------------------------------------------------------------------------
 // Presentation
 // ---------------------------------------------------------------------------
 
-/** What the pill is drawing right now. */
-export type BarShape =
-  /** Dim static dots — the idle hint that the mic is there. */
-  | 'dots'
-  /** The live waveform. */
-  | 'waveform'
-  /** Bars collapsed into a left→right shimmer sweep. */
-  | 'shimmer'
-  /** The ✓ pulse. */
-  | 'check'
-  /** A short message. */
-  | 'message'
-
-export interface BarVisual {
-  shape: BarShape
-  width: number
-  height: number
-  background: string
-  border: string
-  /** Message text for `shape: 'message'`, otherwise empty. */
-  label: string
-  /** Extra state-coloured halo layered onto the base shadow, or null. */
-  glow: string | null
-  /** The latched hands-free indicator dot (PLAN §2.1 "Hands-free"). */
-  handsFree: boolean
-  /** True while this utterance is editing a selection (command mode). */
-  command: boolean
-  /** What VoiceOver and the window title announce. */
-  ariaLabel: string
-  /** True while the state is one an assistive tech should be told about. */
-  announce: boolean
-  /**
-   * A meeting is being recorded right now (PLAN §18.2).
-   *
-   * Rendered as a steady red dot rather than folded into `shape`, because it
-   * is orthogonal to what the pill is doing: dictation still owns the pill and
-   * cycles through its own states, while this stays lit underneath the whole
-   * time. It is also the only always-visible sign that a recording is running,
-   * which makes it a consent surface rather than decoration — the pill is
-   * forced visible while it is set.
-   */
-  recording: boolean
-}
-
 /**
- * The state model both indicator styles share: what each dictation state
- * *means* — its shape, colours, words. The corner orb draws it directly
- * ({@link describeNub}); the pill draws its own Island grammar over the same
- * states ({@link describePill}) and borrows the words.
+ * What each dictation state says to assistive tech — the one part of the
+ * state model both indicator styles share word for word. The pill draws the
+ * Island grammar over the states ({@link describePill}) and the corner orb
+ * borrows that ({@link describeNub}); VoiceOver hears exactly the same in
+ * either, and exactly what it heard before the redesign.
  */
-function describeBase(event: DictationEvent): BarVisual {
+function describeWords(event: DictationEvent): { ariaLabel: string; announce: boolean } {
   switch (event.state) {
     case 'idle':
-      return {
-        shape: 'dots',
-        width: BAR.idleWidth,
-        height: BAR.idleHeight,
-        background: BAR_IDLE_BACKGROUND,
-        border: BAR_IDLE_BORDER,
-        label: '',
-        glow: null,
-        handsFree: false,
-        command: false,
-        ariaLabel: 'Murmur is idle. Hold your dictation key to speak.',
-        announce: false,
-        recording: false,
-      }
+      return { ariaLabel: 'Murmur is idle. Hold your dictation key to speak.', announce: false }
     case 'listening':
       return {
-        shape: 'waveform',
-        width: BAR.activeWidth,
-        height: BAR.activeHeight,
-        background: BAR_BACKGROUND,
-        border: BAR_LISTENING_BORDER,
-        label: '',
-        glow: BAR_GLOW.listening,
-        handsFree: event.handsFree,
-        command: event.command,
         ariaLabel: event.command
           ? 'Listening — speak how to edit your selection'
           : event.handsFree
             ? 'Listening, hands-free mode'
             : 'Listening',
         announce: true,
-        recording: false,
       }
     case 'processing':
       return {
-        shape: 'shimmer',
-        width: BAR.activeWidth,
-        height: BAR.activeHeight,
-        background: BAR_BACKGROUND,
-        border: BAR_BORDER,
-        label: '',
-        glow: null,
-        handsFree: false,
-        command: event.command,
         ariaLabel: event.command
           ? 'Editing your selection'
           : event.stage === 'polishing'
             ? 'Polishing your words'
             : 'Transcribing',
         announce: true,
-        recording: false,
       }
     case 'inserting':
-      return {
-        shape: 'shimmer',
-        width: BAR.activeWidth,
-        height: BAR.activeHeight,
-        background: BAR_BACKGROUND,
-        border: BAR_BORDER,
-        label: '',
-        glow: null,
-        handsFree: false,
-        command: false,
-        ariaLabel: 'Inserting text',
-        announce: true,
-        recording: false,
-      }
+      return { ariaLabel: 'Inserting text', announce: true }
     case 'inserted':
-      return {
-        shape: 'check',
-        width: BAR.insertedWidth,
-        height: BAR.activeHeight,
-        background: BAR_BACKGROUND,
-        border: BAR_BORDER,
-        label: '',
-        glow: BAR_GLOW.inserted,
-        handsFree: false,
-        command: false,
-        ariaLabel: `Inserted ${event.charCount} characters`,
-        announce: true,
-        recording: false,
-      }
+      return { ariaLabel: `Inserted ${event.charCount} characters`, announce: true }
     case 'error':
-      // The short, code-keyed label — never the event's `message`. See
-      // DICTATION_ERROR_LABEL: the message can be a full instruction or an
-      // unbounded string from an engine, and putting either here grew the pill
-      // until it truncated away the part that told the user what to do. The
-      // long form still reaches the user, through the Hub toast and (below)
-      // through the pill's own aria-label.
-      return {
-        shape: 'message',
-        width: errorWidth(DICTATION_ERROR_LABEL[event.code]),
-        height: BAR.messageHeight,
-        background: BAR_ERROR_BACKGROUND,
-        border: BAR_ERROR_BORDER,
-        label: DICTATION_ERROR_LABEL[event.code],
-        glow: BAR_GLOW.error,
-        handsFree: false,
-        command: false,
-        ariaLabel: event.message,
-        announce: true,
-        recording: false,
-      }
+      // The long form. The pill's own label is the short, code-keyed one —
+      // see DICTATION_ERROR_LABEL.
+      return { ariaLabel: event.message, announce: true }
   }
 }
 
@@ -532,7 +264,7 @@ export interface PillVisual {
  * VoiceOver says exactly what it said before the redesign.
  */
 export function describePill(event: DictationEvent, recording = false): PillVisual {
-  const base = describeBase(event)
+  const words = describeWords(event)
   const common = {
     lit: false,
     tone: null,
@@ -541,8 +273,8 @@ export function describePill(event: DictationEvent, recording = false): PillVisu
     label: '',
     timer: false,
     recording,
-    ariaLabel: base.ariaLabel,
-    announce: base.announce,
+    ariaLabel: words.ariaLabel,
+    announce: words.announce,
   } satisfies Partial<PillVisual>
 
   switch (event.state) {
@@ -676,12 +408,6 @@ export function warmupSequence(): ReadonlyArray<{ event: DictationEvent; ms: num
   ]
 }
 
-/** ~6.2 px per character at 11 px type, plus padding and the warning glyph. */
-export function errorWidth(message: string): number {
-  const measured = Math.round(70 + message.length * 6.2)
-  return Math.min(BAR.errorMaxWidth, Math.max(BAR.errorMinWidth, measured))
-}
-
 function clampWidth(width: number): number {
   return Math.min(BAR.maxWidth, Math.round(width))
 }
@@ -813,25 +539,33 @@ function clusterButtons(event: DictationEvent): ClusterButton[] {
 // The corner orb ("nub")
 // ---------------------------------------------------------------------------
 
+/**
+ * The corner orb's geometry — the Island bent around a screen corner.
+ *
+ * Everything the pill is, the orb is too: the same true black, the same
+ * springs, the same states and glyphs, the same iridescent light lit only
+ * while it can hear you. What changes is the shape: a quarter-disc centred on
+ * the screen corner, so every drawing inside it is polar. All positions below
+ * are measured from that corner (x along the bottom edge, y up the side), for
+ * the bottom-left case; the bottom-right one is its mirror image.
+ */
 export const NUB = {
   /** The sliver that shows when nothing is happening. */
   idleRadius: 22,
   /**
    * Every state that is not idle, at one size.
    *
-   * The pill sizes each state separately — it has a width to spend, and a
-   * short "Inserting" deserves less of it than a live waveform. The orb has no
-   * such argument to make: the states differ in what is *drawn* inside it, and
-   * resizing the disc between them meant the corner of the screen breathed in
-   * and out four times per utterance. One size, entered once and left once, so
-   * the only motion during a dictation is the fan responding to your voice.
+   * The pill has a width to spend and spends it (the ✓ closes into a circle,
+   * an error fits its label). The orb has no such argument to make: resizing
+   * the disc between states made the corner of the screen breathe in and out
+   * four times per utterance. One size, entered once and left once, so the
+   * only motion during a dictation is the light and the rays answering your
+   * voice.
    *
    * Small on purpose, too. Earlier versions went to 70 and then 46, and both
    * made the growth itself the event — something lunged out of the corner on
-   * every key press. Under twice the idle sliver is enough to read as *on* at
-   * a glance while staying furniture rather than a performance; the fan,
-   * `arcRadius` and `idleDotRadius` are all sized as fractions of these two
-   * radii, so moving either means moving those with it.
+   * every key press. The rays, the glyphs and the lights are all placed
+   * against these two radii, so moving either means moving them with it.
    */
   activeRadius: 42,
   /** Hovering grows it, the way hovering widens the pill. */
@@ -850,96 +584,84 @@ export const NUB = {
    */
   overhang: 24,
   /**
-   * The canvas is fixed at this size and clipped by the disc, exactly as the
-   * pill's is — that is what makes the fan look like it *emerges* from behind
-   * the corner as the orb grows, rather than being redrawn at a new scale 60
-   * times a second during a 170 ms morph.
+   * The canvas the rays are drawn on: fixed, pinned into the corner and
+   * clipped by the disc, exactly as the pill's is clipped by the capsule. That
+   * is what makes the rays look like they *emerge* from behind the screen edge
+   * as the orb grows, and nothing is re-measured during the morph.
    */
   canvas: 56,
-  /** Slightly slower than the pill's: a bigger travel needs a longer beat. */
-  morphMs: 170,
-  /** The listening fan: rays radiating from the corner. */
   /**
-   * Ray count follows the fan's radius: the rays are spread over a fixed 72°,
-   * so their spacing is `fanRadius × span / (rays − 1)`. Eighteen of them at
-   * this radius would sit ~2 px apart — solid, not a fan — so the count came
-   * down with the geometry to keep the ~3 px gap the pill's waveform has.
+   * The spectrum, fanned around the corner: the pill's bars as rays. Seven,
+   * not eleven — they are spread over 70° at a 26 px radius, and seven keeps
+   * the pill's ~3 px of black between neighbours where they start.
    */
-  rays: 11,
-  rayWidth: 2,
-  /**
-   * Where the rays start, and how far they reach at full volume.
-   *
-   * Deliberately close to the rim — about two thirds out. Sitting the fan
-   * halfway made the orb read as a small dial inside a large empty disc; out
-   * here it reads as the edge of the thing responding, which is what a
-   * waveform hugging the end of a capsule does.
-   */
-  fanRadius: 27,
-  rayMinLength: 2,
+  rays: 7,
+  /** As wide as the pill's bars; a silent ray is a dot this size. */
+  rayWidth: 3,
+  /** Where each ray's dot sits, from the corner. */
+  fanRadius: 26,
+  /** How far a ray reaches past its dot at full voice. */
   rayMaxLength: 12,
   /**
-   * The fan's angular span in degrees, measured from the screen edge the orb
-   * sits against. Held off 0 and 90 so the outermost rays are not lying flat
-   * along the bezel, which reads as a rendering fault rather than as a taper.
+   * The fan's span in degrees, up from the bottom edge. Held off 0 and 90 so
+   * the outermost rays do not lie flat along the bezel, which reads as a
+   * rendering fault rather than as a taper.
    */
-  spanStartDegrees: 9,
-  spanEndDegrees: 81,
-  /** Where the processing arc sweeps, and the idle dots sit — each about two
-   * thirds of the way out of its own state's disc, like the fan. */
-  arcRadius: 26,
-  idleDotRadius: 13,
-  idleDots: 3,
+  spanStartDegrees: 10,
+  spanEndDegrees: 80,
+  /** The transcribing ripple's lift — a little less than the pill's 6 px. */
+  rippleLift: 5,
+  /**
+   * The glyph in the body of the disc — the ✓, the warning, the sparkle and
+   * the pen of a named step. A 14 px box this far in from both edges, so it
+   * sits on the diagonal where the disc is deepest.
+   */
+  mark: { inset: 9, size: 14 },
+  /**
+   * The hands-free / command badge, along the bottom edge inside the fan —
+   * where the pill puts it at its leading edge.
+   */
+  badge: { x: 10, y: 3, size: 10 },
+  /** The meeting-recording light, up the side, inside even the idle sliver. */
+  recordingLight: { x: 3, y: 14, size: 5 },
+  /**
+   * The rim's turning disc. It is centred not on the corner but this far into
+   * the disc, near its centroid: seen from there the lit arc spans ~150° of
+   * the gradient, so the light moves through several colours at once, as it
+   * does round the pill. Wide enough to cover the arc at the hovered radius.
+   */
+  rimCentre: 16,
+  rimDisc: 80,
+  /** The bloom: a disc of the light centred on the corner, this much wider than the orb. */
+  bloomSpread: 52,
+  bloomDisc: 120,
+  /** The error label's capsule stands this far above the orb. */
+  trayGap: 10,
 } as const
 
 /**
  * The corner orb's presentation (the `corner` Bar style).
  *
- * Everything but the geometry is the pill's — same shapes, same colours, same
- * aria labels — because they are two drawings of one state machine, and a user
- * who switches styles should not have to relearn what green means.
+ * The pill's own description with a radius in place of a width and height:
+ * they are two drawings of one state machine, and a user who switches styles
+ * should not have to relearn what the light, the glyphs or green mean. The
+ * hands-free timer is the one thing left out — there is no room for it in a
+ * quarter-disc, and the lock badge and the aria label still say hands-free.
  */
-export interface NubVisual extends Omit<BarVisual, 'width' | 'height'> {
+export interface NubVisual extends Omit<PillVisual, 'width' | 'height' | 'timer'> {
   /** Radius of the quarter-disc, in CSS px, measured from the screen corner. */
   radius: number
 }
 
 export function describeNub(event: DictationEvent, hovered = false, recording = false): NubVisual {
-  const base = describeBase(event)
+  const { width: _width, height: _height, timer: _timer, ...rest } = describePill(event, recording)
   const radius = Math.min(NUB.maxRadius, nubRadius(event) + (hovered ? NUB.hoverGrowth : 0))
-  const { width: _width, height: _height, ...rest } = base
-  return { ...rest, radius, recording }
+  return { ...rest, radius }
 }
 
 /** Out, or in. The orb has exactly two sizes — see {@link NUB.activeRadius}. */
 function nubRadius(event: DictationEvent): number {
   return event.state === 'idle' ? NUB.idleRadius : NUB.activeRadius
-}
-
-// ---------------------------------------------------------------------------
-// The start / stop flourish
-// ---------------------------------------------------------------------------
-
-/** A ring blooming outward as dictation starts, or collapsing as it stops. */
-export type Flourish = 'start' | 'stop'
-
-/**
- * Which flourish — if any — a state transition earns.
- *
- * Only the edges of `listening` count. Not `processing`, not `inserted`: those
- * already have their own signals (the shimmer, the ✓), and a ring on every
- * transition would turn a punctuation mark into wallpaper. This is the moment
- * the user's key press either took or did not, which is the one thing they
- * cannot otherwise confirm without looking away from what they are typing into.
- */
-export function flourishFor(
-  previous: DictationEvent['state'],
-  next: DictationEvent['state'],
-): Flourish | null {
-  if (previous === next) return null
-  if (next === 'listening') return 'start'
-  if (previous === 'listening') return 'stop'
-  return null
 }
 
 /**

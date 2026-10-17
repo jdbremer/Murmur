@@ -19,7 +19,6 @@ import {
   describeCluster,
   describeNub,
   describePill,
-  flourishFor,
   HOVER_ZONE,
   isBarVisible,
   NUB,
@@ -30,7 +29,6 @@ import {
   type ClusterAction,
   type ClusterButton,
   type ClusterSpec,
-  type Flourish,
 } from './visual'
 
 /**
@@ -39,13 +37,6 @@ import {
  * window being hidden (see applyBarVisibility in main/index.ts).
  */
 const EXIT_MS = 170
-
-/**
- * How long a start / stop ring lives before it is taken out of the DOM. Must
- * outlast the longest flourish animation in bar.css (the 420 ms bloom), or the
- * ring is unmounted mid-flight.
- */
-const FLOURISH_MS = 460
 
 /**
  * The floating dictation pill (PLAN §2.1).
@@ -84,13 +75,8 @@ export function Bar(): React.JSX.Element | null {
   const visibilityRef = useRef<BarVisibility>('showWhileDictating')
   const [style, setStyle] = useState<BarStyle>('pill')
   const [corner, setCorner] = useState<BarCorner>('bottomLeft')
-  /** The start / stop ring (settings: barFlourish), keyed so it can replay. */
-  const [flourish, setFlourish] = useState<{ kind: Flourish; key: number } | null>(null)
-  const flourishEnabledRef = useRef(true)
-  /** The same setting as state, for the pill's light (a prop, not a ref). */
+  /** Brighten the light for a beat as listening starts (settings: barFlourish). */
   const [flourishEnabled, setFlourishEnabled] = useState(true)
-  const flourishKey = useRef(0)
-  const previousState = useRef<DictationEvent['state']>('idle')
   const [hovered, setHovered] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [devices, setDevices] = useState<AudioDevice[]>([])
@@ -128,14 +114,6 @@ export function Bar(): React.JSX.Element | null {
       presenter.current.receive(next, Date.now())
       if (next.state === 'listening') levelRef.current = next.level
       if (next.state === 'idle') levelRef.current = 0
-      // The ring marks the edges of `listening` — from the *machine's* events,
-      // not the presenter's held view, so it fires the moment the key lands.
-      const kind = flourishFor(previousState.current, next.state)
-      previousState.current = next.state
-      if (kind && flourishEnabledRef.current) {
-        flourishKey.current += 1
-        setFlourish({ kind, key: flourishKey.current })
-      }
       settle(Date.now())
     }
 
@@ -150,13 +128,6 @@ export function Bar(): React.JSX.Element | null {
       unsubscribeLevel()
     }
   }, [settle])
-
-  // The ring removes itself once its animation has finished.
-  useEffect(() => {
-    if (flourish === null) return
-    const timer = setTimeout(() => setFlourish(null), FLOURISH_MS)
-    return () => clearTimeout(timer)
-  }, [flourish])
 
   // The held ✓ / error visual expiring is the one state change that no event
   // drives, so it gets a timer of its own.
@@ -180,7 +151,6 @@ export function Bar(): React.JSX.Element | null {
       setVisibility(settings.barVisibility)
       setStyle(settings.barStyle)
       setCorner(settings.barCorner)
-      flourishEnabledRef.current = settings.barFlourish
       setFlourishEnabled(settings.barFlourish)
       setMicDeviceId(settings.micDeviceId)
       setHotkeyKey(settings.hotkey.key)
@@ -382,18 +352,10 @@ export function Bar(): React.JSX.Element | null {
     }
   }, [setInteractive, visible])
 
-  // Gone: the exit has played and nothing is on screen. The corner orb
-  // unmounts; the pill stays mounted, invisible and inert (see `data-away`).
+  // Gone: the exit has played and nothing is on screen. Either shape stays
+  // mounted, invisible and inert (see `data-away`), so its next entrance finds
+  // its light layers already rasterised.
   const away = !visible && !present
-  if (away && style === 'corner') {
-    // Nothing to show, but the rehearsal still needs a stage. Main lends a
-    // fully transparent window for exactly this (WindowManager.beginBarWarmup).
-    return warming ? (
-      <div className="relative h-full w-full">
-        <Warmup style={style} corner={corner} reducedMotion={reducedMotion} onDone={onWarmedUp} />
-      </div>
-    ) : null
-  }
 
   const onClusterAction = (action: ClusterAction): void => {
     switch (action) {
@@ -434,6 +396,12 @@ export function Bar(): React.JSX.Element | null {
         className="nub-stage relative h-full w-full"
         data-corner={corner}
         data-leaving={visible ? undefined : 'true'}
+        // Kept rather than unmounted while away, for the pill's reason (see
+        // its stage below) — except while the rehearsal plays: an away stage
+        // is fully transparent, the compositor skips everything inside it,
+        // and the ghost would rasterise nothing. Main holds the window at
+        // zero alpha for the rehearsal, so nothing shows on screen either way.
+        data-away={away && !warming ? 'true' : undefined}
       >
         {/* The window hangs NUB.overhang below the screen so macOS's own
             window-corner rounding falls off the panel (see bar-layout.ts).
@@ -464,12 +432,13 @@ export function Bar(): React.JSX.Element | null {
 
           <Nub
             visual={nubVisual}
+            state={event.state}
             corner={corner}
             levelRef={levelRef}
             reducedMotion={reducedMotion}
             orbRef={pillRef}
             clusterUp={showCluster || clusterPresent}
-            flourish={flourish}
+            flourish={flourishEnabled}
           />
 
           {menuOpen ? (
@@ -640,12 +609,14 @@ function Warmup({
       >
         <Nub
           visual={nubVisual}
+          state={event.state}
           corner={corner}
           levelRef={levelRef}
           reducedMotion={reducedMotion}
           orbRef={pillRef}
           clusterUp={false}
-          flourish={event.state === 'listening' ? { kind: 'start', key: 1 } : null}
+          flourish
+          rehearsal
         />
       </div>
     )
