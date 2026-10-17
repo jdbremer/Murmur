@@ -184,6 +184,12 @@ export const DICTATION_STREAM = {
   minSegmentMs: 1_500,
   maxSegmentMs: 12_000,
   overlapMs: 2_000,
+  /**
+   * Whisper re-decodes everything up to this long at each pause (see
+   * IncrementalTranscriber). Under its 30-second window with the overlap and
+   * the VAD's padding to spare.
+   */
+  windowMs: 24_000,
   /** Avoid repeatedly speculating on an unchanged pause. */
   maxSpeculativeChars: 4_000,
 } as const

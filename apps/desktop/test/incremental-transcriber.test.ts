@@ -2,15 +2,17 @@ import { describe, expect, it, vi } from 'vitest'
 import { UtteranceBuffer } from '../src/main/audio/buffer'
 import {
   IncrementalTranscriber,
+  contextFor,
+  joinAtPause,
   reconcileOverlap,
 } from '../src/main/dictation/incremental-transcriber'
 import { concat, roomTone, speechLike } from './helpers/pcm'
 
-function harness(outputs: string[]) {
+function harness(outputs: string[], windowMs = 0) {
   const buffer = new UtteranceBuffer()
   const abort = new AbortController()
   const partials: string[] = []
-  const transcribe = vi.fn(async () => ({
+  const transcribe = vi.fn(async (_pcm: Float32Array, _signal: AbortSignal, _context: string) => ({
     text: outputs.shift() ?? '',
     durationMs: 20,
     avgLogProb: null,
@@ -21,6 +23,7 @@ function harness(outputs: string[]) {
     transcribe,
     onSpeech: () => undefined,
     onPartial: (text) => partials.push(text),
+    windowMs,
   })
   const feed = (pcm: Float32Array): void => {
     for (let i = 0; i < pcm.length; i += 1600) {
@@ -51,6 +54,67 @@ describe('transcription during recording', () => {
     const result = await h.stream.finish(h.buffer.drain())
     expect(result.text).toBe('Ship it on Tuesday. Actually, scratch that, Wednesday.')
     expect(h.transcribe).toHaveBeenCalledTimes(2)
+  })
+
+  it('decodes each segment with the text before it, without its closing stop', async () => {
+    const h = harness(['If I hosted this myself.', 'in my own cluster, would it work?'])
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toHaveLength(1))
+    h.feed(speechLike(900))
+    const result = await h.stream.finish(h.buffer.drain())
+    expect(h.transcribe.mock.calls.map((call) => call[2])).toEqual(['', 'If I hosted this myself'])
+    expect(result.text).toBe('If I hosted this myself in my own cluster, would it work?')
+  })
+
+  it('decodes the whole window again at a pause, so a pause sits inside its sentence', async () => {
+    const h = harness(
+      ['If I hosted this myself.', 'If I hosted this myself in my own cluster.'],
+      24_000,
+    )
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toEqual(['If I hosted this myself.']))
+    h.feed(concat(speechLike(1600), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toHaveLength(2))
+    const result = await h.stream.finish(h.buffer.drain())
+    expect(result.text).toBe('If I hosted this myself in my own cluster.')
+    const [first, second] = h.transcribe.mock.calls
+    expect(second![0].length).toBeGreaterThan(first![0].length + 16 * 1500)
+    expect(second![2]).toBe('')
+    expect(h.transcribe).toHaveBeenCalledTimes(2)
+  })
+
+  it('decodes only the tail after release, with the window as its context', async () => {
+    const h = harness(['If I hosted this myself.', 'in my own cluster, would it work?'], 24_000)
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toHaveLength(1))
+    h.feed(speechLike(1600))
+    const result = await h.stream.finish(h.buffer.drain())
+    expect(result.text).toBe('If I hosted this myself in my own cluster, would it work?')
+    const [first, second] = h.transcribe.mock.calls
+    expect(second![0].length).toBeLessThan(first![0].length)
+    expect(second![2]).toBe('If I hosted this myself')
+  })
+
+  it('does not decode a window again when nothing was said since', async () => {
+    const h = harness(['Ship it on Tuesday.'], 24_000)
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toEqual(['Ship it on Tuesday.']))
+    h.feed(roomTone(2500))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect((await h.stream.finish(h.buffer.drain())).text).toBe('Ship it on Tuesday.')
+    expect(h.transcribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('closes a full window at its last pause and carries its text as context', async () => {
+    const h = harness(['Ship it on Tuesday.', 'and tell Morgan.'], 2_000)
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toHaveLength(1))
+    h.feed(speechLike(1600))
+    const result = await h.stream.finish(h.buffer.drain())
+    expect(result.text).toBe('Ship it on Tuesday and tell Morgan.')
+    const [first, second] = h.transcribe.mock.calls
+    expect(second![0].length).toBeLessThan(first![0].length)
+    expect(second![2]).toBe('Ship it on Tuesday')
   })
 
   it('keeps intentional repetition across a silence boundary', async () => {
@@ -111,6 +175,86 @@ describe('transcription during recording', () => {
     h.feed(speechLike(60_000))
     expect(h.transcribe).toHaveBeenCalledTimes(1)
     h.abort.abort()
+  })
+})
+
+describe('joining at a pause', () => {
+  it('drops a stop the next segment carries on through', () => {
+    expect(joinAtPause('If I hosted this myself.', 'in my own cluster.')).toBe(
+      'If I hosted this myself in my own cluster.',
+    )
+    expect(joinAtPause('It should...', 'stay on continuously.')).toBe(
+      'It should stay on continuously.',
+    )
+  })
+
+  it('drops a stop after a word no sentence ends on', () => {
+    expect(joinAtPause('Can you explain the.', 'Feed forward layers?')).toBe(
+      'Can you explain the Feed forward layers?',
+    )
+    expect(joinAtPause('This is going to be for our.', 'General manager.')).toBe(
+      'This is going to be for our General manager.',
+    )
+  })
+
+  it('lowers a capital only on a common word, never on a likely name', () => {
+    expect(joinAtPause('I wonder if Mullen would...', 'Accept the claim.')).toBe(
+      'I wonder if Mullen would... Accept the claim.',
+    )
+    expect(joinAtPause('So...', 'The request goes into prefill.')).toBe(
+      'So the request goes into prefill.',
+    )
+    expect(joinAtPause('Deploy it to the.', 'Kubernetes cluster.')).toBe(
+      'Deploy it to the Kubernetes cluster.',
+    )
+    expect(joinAtPause('Run it on the.', 'IT laptop.')).toBe('Run it on the IT laptop.')
+    expect(joinAtPause('Then...', 'I left.')).toBe('Then... I left.')
+  })
+
+  it('keeps a stop before a new sentence the model capitalised', () => {
+    expect(joinAtPause('I did it myself.', 'It works now.')).toBe('I did it myself. It works now.')
+    expect(joinAtPause('Ship it on Tuesday.', 'Actually, Wednesday.')).toBe(
+      'Ship it on Tuesday. Actually, Wednesday.',
+    )
+  })
+
+  it('keeps questions, exclamations, quotes and abbreviations as they are', () => {
+    expect(joinAtPause('Does that make sense?', 'just do an analysis.')).toBe(
+      'Does that make sense? just do an analysis.',
+    )
+    expect(joinAtPause('Stop!', 'and wait.')).toBe('Stop! and wait.')
+    expect(joinAtPause('She said "go."', 'and left.')).toBe('She said "go." and left.')
+    expect(joinAtPause('It ships in the U.S.', 'and Canada.')).toBe(
+      'It ships in the U.S. and Canada.',
+    )
+  })
+
+  it('lowers a common word after a piece that ended no sentence', () => {
+    expect(joinAtPause('If I hosted this myself', 'In my own cluster.')).toBe(
+      'If I hosted this myself in my own cluster.',
+    )
+    expect(joinAtPause('I asked Morgan', 'Kubernetes questions.')).toBe(
+      'I asked Morgan Kubernetes questions.',
+    )
+    expect(joinAtPause('When I double click', 'I see it.')).toBe('When I double click I see it.')
+  })
+
+  it('joins empty and unpunctuated pieces with a space', () => {
+    expect(joinAtPause('', 'Hello.')).toBe('Hello.')
+    expect(joinAtPause('Hello.', '')).toBe('Hello.')
+    expect(joinAtPause('if I hosted this myself', 'in my own cluster')).toBe(
+      'if I hosted this myself in my own cluster',
+    )
+  })
+})
+
+describe('segment context', () => {
+  it('is the tail of the text from a word boundary, without a closing stop', () => {
+    expect(contextFor('Ship it on Tuesday.')).toBe('Ship it on Tuesday')
+    expect(contextFor('It should...')).toBe('It should')
+    expect(contextFor('Does that make sense?')).toBe('Does that make sense?')
+    expect(contextFor('alpha beta gamma delta', 12)).toBe('gamma delta')
+    expect(contextFor('')).toBe('')
   })
 })
 

@@ -22,6 +22,7 @@ import {
   averageLogProb,
   buildInitialPrompt,
   inferenceForm,
+  segmentPrompt,
   pickModelFile,
   transcriptFromResponse,
 } from '../src/main/engines/stt/whisper-cpp'
@@ -262,6 +263,28 @@ describe('whisper request helpers (PLAN §6.4)', () => {
 
     const many = Array.from({ length: 500 }, (_value, index) => `term${index}`)
     expect(buildInitialPrompt(many, 100).length).toBeLessThanOrEqual(100)
+  })
+
+  it('puts the preceding speech after the vocabulary, where Whisper keeps it', () => {
+    expect(segmentPrompt(['Murmur', 'ETA'], 'and then we ship it')).toBe(
+      'Murmur, ETA. and then we ship it',
+    )
+    expect(segmentPrompt([], 'and then we ship it')).toBe('and then we ship it')
+    expect(segmentPrompt(['Murmur'])).toBe('Murmur')
+    const form = inferenceForm(new Float32Array(160), {
+      language: 'en',
+      vocabulary: [],
+      context: 'If I hosted this myself',
+    })
+    expect(form.get('prompt')).toBe('If I hosted this myself')
+  })
+
+  it('gives the context its room out of the vocabulary budget', () => {
+    const many = Array.from({ length: 500 }, (_value, index) => `term${index}`)
+    const context = 'x'.repeat(200)
+    const prompt = segmentPrompt(many, context, 800)
+    expect(prompt.endsWith(context)).toBe(true)
+    expect(prompt.length).toBeLessThanOrEqual(802)
   })
 
   it('averages the per-segment log probabilities', () => {

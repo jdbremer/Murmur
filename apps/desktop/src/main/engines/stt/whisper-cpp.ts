@@ -296,7 +296,7 @@ export function pickModelFile(model: ModelRef): string | null {
  */
 export function inferenceForm(
   pcm: Float32Array,
-  options: Pick<UtteranceOptions, 'language' | 'vocabulary'>,
+  options: Pick<UtteranceOptions, 'language' | 'vocabulary' | 'context'>,
 ): FormData {
   const form = new FormData()
   form.append(
@@ -307,7 +307,7 @@ export function inferenceForm(
   form.append('response_format', 'verbose_json')
   form.append('temperature', '0')
   if (options.language && options.language !== 'auto') form.append('language', options.language)
-  const prompt = buildInitialPrompt(options.vocabulary)
+  const prompt = segmentPrompt(options.vocabulary, options.context)
   if (prompt) form.append('prompt', prompt)
   return form
 }
@@ -360,6 +360,19 @@ export function buildInitialPrompt(vocabulary: readonly string[], maxChars = 800
     length += cost
   }
   return terms.join(', ')
+}
+
+/**
+ * The vocabulary, then the speech just before this segment. Whisper reads its
+ * prompt as the preceding transcript and keeps only the last 224 tokens of it,
+ * so the context goes last and the vocabulary gives up the room it needs.
+ */
+export function segmentPrompt(vocabulary: readonly string[], context = '', maxChars = 800): string {
+  const recent = context.trim().slice(-maxChars)
+  const terms = buildInitialPrompt(vocabulary, maxChars - recent.length)
+  if (!terms) return recent
+  if (!recent) return terms
+  return `${terms}${/[.?!]$/u.test(terms) ? '' : '.'} ${recent}`
 }
 
 /** Mean of the per-segment `avg_logprob` values whisper.cpp reports. */

@@ -1,0 +1,46 @@
+[
+  {
+    "name": "kubernetes",
+    "text": "If I hosted this myself | in my own Kubernetes cluster, would I be able to make this all work easier?"
+  },
+  {
+    "name": "warranty",
+    "text": "The main reason that I want to do this is that the sprayer nozzle keeps getting stuck. | I'm wondering if the manufacturer would | accept the warranty claim | if I send them the receipt."
+  },
+  {
+    "name": "pilot",
+    "text": "Inside of this repo there is a pilot project, | and in that pilot we wanted to make the documentation | easier to read for humans. | I got some really good feedback from it, | so I want to bring that concept | over to this repo."
+  },
+  {
+    "name": "phases",
+    "text": "The first thing we need to do is understand the structure | and the layout of the documents. | Then we go through all of them | and make sure that we are following the rule set. | After that we can make the edits, | and in the final phase I want to go through the code | systematically."
+  },
+  {
+    "name": "address",
+    "text": "This paper check was sent already, | and it likely had the wrong address on it | even though there were efforts to correct it. | Something was missed, | so the following is the right address."
+  },
+  {
+    "name": "feedforward",
+    "text": "Can you explain the | feed forward layers? | When you say layers, | I'm guessing that's what you're talking about. | What I don't understand is the attention, | and why the arrow goes in both directions | between the two racks."
+  },
+  {
+    "name": "slides",
+    "text": "This is going to be for | our general manager and a few other people, | so it needs to be super concise. | I essentially want a very simple slide deck | that gets to the point | and removes all of the fluff."
+  },
+  {
+    "name": "toggle",
+    "text": "When I double click on the key | it should stay on continuously, | but that doesn't happen. | And when I'm in toggle mode | I can double click and single click | and it behaves in a weird way, | so that whole flow needs to be updated."
+  },
+  {
+    "name": "pricing",
+    "text": "In the pricing model you gave me earlier, | could you also add the new hardware stack | and show where the potential upside is | compared with just buying more of the current servers?"
+  },
+  {
+    "name": "continuous",
+    "text": "We should schedule the deployment for Tuesday morning after the standup, and before that we need to make sure the database migration has been tested on staging, the feature flags are configured for the beta customers, and the rollback plan is written down somewhere everyone can find it. | Does that make sense to you?"
+  },
+  {
+    "name": "long",
+    "text": "I think the first thing that we need to do is understand the structure | and the layout of the whole project. | Once we have that, | we should go through every document | and make sure that each one follows the same rule set, | because a lot of them were written | before the rules existed. | After that we can make the corrections, | and in the final phase I want to go through all of the code | systematically | and check how each document fits with it, | since there have been a lot of changes | since the documents were created. | The end goal is a set of documents | that are easier for people to review."
+  }
+]

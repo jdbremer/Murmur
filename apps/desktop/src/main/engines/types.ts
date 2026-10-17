@@ -47,6 +47,12 @@ export interface SttOptions {
 export interface UtteranceOptions {
   language: string
   vocabulary: readonly string[]
+  /**
+   * What the speaker said just before this audio, when it is one segment of a
+   * longer utterance. Whisper conditions on it after the vocabulary; engines
+   * without a text prompt ignore it.
+   */
+  context?: string
   /** Aborts an in-flight request when the user cancels. */
   signal?: AbortSignal
 }

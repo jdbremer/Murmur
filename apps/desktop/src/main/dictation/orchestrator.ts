@@ -347,7 +347,10 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#incremental = new IncrementalTranscriber({
       buffer: this.#buffer,
       signal,
-      transcribe: (pcm, requestSignal) => this.#transcribe(context, pcm, requestSignal),
+      transcribe: (pcm, requestSignal, preceding) =>
+        this.#transcribe(context, pcm, requestSignal, preceding),
+      // ONNX decoders' cost grows with the audio, so they decode each segment once.
+      windowMs: context.sttEngine.id === 'whisper-cpp' ? DICTATION_STREAM.windowMs : 0,
       onSpeech: () => this.#speculation.cancel(),
       onPartial: (text) => {
         if (signal.aborted || this.#phase !== 'listening') return
@@ -920,6 +923,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     context: UtteranceContext,
     pcm: Float32Array,
     signal: AbortSignal,
+    preceding?: string,
   ): Promise<Transcript> {
     const observe = context.latency.observer('stt')
     observe('queued')
@@ -931,6 +935,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       const result = await context.sttEngine.transcribe(pcm, {
         language: context.settings.language,
         vocabulary: [...this.#deps.dictionary().map((entry) => entry.term), ...context.code.terms],
+        ...(preceding ? { context: preceding } : {}),
         signal,
       })
       observe('completed')
