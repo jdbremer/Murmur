@@ -237,6 +237,18 @@ export function checkPulseScale(elapsedMs: number, durationMs = 320): number {
   )
 }
 
+/**
+ * How far one drawing has become the next, 0..1, `elapsedMs` into a hand-off
+ * of `durationMs` (see HANDOFF in visual.ts). Ease-out — the change is
+ * committed early and settles late, the same shape as the capsule's own morph,
+ * so an interior handing off never lags the glass it sits in.
+ */
+export function settle(elapsedMs: number, durationMs: number): number {
+  if (!(durationMs > 0) || elapsedMs >= durationMs) return 1
+  if (!(elapsedMs > 0)) return 0
+  return easeOutCubic(elapsedMs / durationMs)
+}
+
 function easeOutCubic(t: number): number {
   return 1 - Math.pow(1 - clamp01(t), 3)
 }

@@ -241,3 +241,63 @@ export class SessionConfidence {
     return score < baseline - SESSION_CONFIDENCE_MARGIN
   }
 }
+
+// ---------------------------------------------------------------------------
+// The transcription response
+// ---------------------------------------------------------------------------
+
+/**
+ * What a transcription response carries, whichever server sent it.
+ *
+ * whisper.cpp's `verbose_json` and the OpenAI transcription API agree on the
+ * two fields that matter here — the flattened `text`, and `segments` with a
+ * per-segment `avg_logprob` — which is why the bundled sidecar and a
+ * user-supplied endpoint share the post-processing below instead of each
+ * growing its own copy.
+ */
+export interface TranscriptionResponse {
+  text?: string
+  segments?: { text?: string; avg_logprob?: number }[]
+}
+
+/**
+ * The transcript in a transcription response, with an invented tail removed.
+ *
+ * Whisper invents a short agreeable sentence when an utterance ends in
+ * near-silence — "Okay." "Yeah." "Thank you." The guard needs the segments to
+ * see it, so the text is rebuilt from them rather than taken from `text`, which
+ * has already flattened them together.
+ *
+ * A response with no segments — a server answering in plain `json`, or one that
+ * does not report them — falls back to that flattened text and goes unguarded.
+ * That is the honest outcome rather than a gap: the tail test is a comparison
+ * between segments, so where there are none there is nothing to compare.
+ */
+export function transcriptFromResponse(payload: TranscriptionResponse): {
+  text: string
+  dropped: string | null
+} {
+  const segments = (payload.segments ?? []).map((segment) => ({
+    text: segment.text,
+    avgLogProb: segment.avg_logprob,
+  }))
+  const stripped = stripHallucinatedTail(segments)
+
+  // Not `.trim()`: whisper.cpp joins its segments with newlines and a segment
+  // boundary is a pause, so trimming the ends leaves a line break wherever
+  // the speaker drew breath — see the top of this file.
+  const joined =
+    stripped.segments.length > 0
+      ? stripped.segments.map((segment) => segment.text ?? '').join(' ')
+      : (payload.text ?? '')
+  return { text: normaliseTranscript(joined), dropped: stripped.dropped }
+}
+
+/** Mean of the per-segment `avg_logprob` values, or null when none are reported. */
+export function averageLogProb(payload: TranscriptionResponse): number | null {
+  const values = (payload.segments ?? [])
+    .map((segment) => segment.avg_logprob)
+    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+  if (values.length === 0) return null
+  return values.reduce((sum, value) => sum + value, 0) / values.length
+}

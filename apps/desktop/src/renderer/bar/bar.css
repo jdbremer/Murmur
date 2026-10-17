@@ -58,6 +58,13 @@ body {
  * layer on every frame, and with several elements doing it at once the hover
  * swap visibly hitched. Every entrance here is transform + opacity only —
  * the two properties the compositor can play without repainting.
+ *
+ * The same discipline, one level up: every light around the capsule — the
+ * halo, the rim, the orb's aurora — is a layer that stays mounted and has its
+ * opacity transitioned, never an element that mounts and unmounts. A layer
+ * that appears in one frame is a pop however good the frames after it are,
+ * and mounting a blurred layer is also exactly the moment the GPU may have to
+ * compile a pipeline for it (see WARMUP in visual.ts).
  */
 .bar-stage {
   transform-origin: 50% 100%;
@@ -81,6 +88,12 @@ body {
     opacity: 0;
     transform: translateY(10px) scale(0.92);
   }
+}
+
+/* The start-up rehearsal (WARMUP in visual.ts): every drawing, once, at an
+   opacity nobody can see. Never a pointer target. */
+.bar-warmup {
+  pointer-events: none;
 }
 
 /*
@@ -193,6 +206,53 @@ body {
 }
 
 /*
+ * The ✓ folding away when its hold ends (HANDOFF.leaveMs). The capsule is
+ * shrinking to the resting sliver around it over the same beat; the glyph
+ * shrinks with it and dims, so the two read as one thing closing rather than
+ * a glyph vanishing and then a box shrinking. Ease-in: it leaves faster than
+ * it arrived.
+ */
+.bar-check-leave {
+  animation: bar-check-leave 140ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+@keyframes bar-check-leave {
+  to {
+    opacity: 0;
+    transform: scale(0.55);
+  }
+}
+
+/*
+ * The error label. The capsule grows to fit it over the morph; the words used
+ * to be there from the first frame and got ellipsis-truncated through every
+ * intermediate width — "N…", "No s…", "No speec…" — as if being typed. Now
+ * they fade up a beat behind the glass, by which point it is wide enough to
+ * hold them. On the way out they dim as the capsule shrinks.
+ */
+.bar-label {
+  animation: bar-label-in 240ms cubic-bezier(0.2, 0.8, 0.2, 1) 70ms both;
+}
+
+.bar-label[data-leaving='true'],
+.nub-tray[data-leaving='true'] {
+  animation: bar-label-out 120ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+@keyframes bar-label-in {
+  from {
+    opacity: 0;
+    transform: translateY(1px);
+  }
+}
+
+@keyframes bar-label-out {
+  to {
+    opacity: 0;
+  }
+}
+
+/*
  * The corner orb's entrance and exit.
  *
  * It scales out of the screen corner itself rather than rising off the bottom
@@ -251,17 +311,33 @@ body {
  * The orb's aurora core — a conic band of indigo-violet light revolving
  * around the screen corner, clipped by the disc.
  *
- * Spun by the compositor: the element is a fixed-size square (Nub.tsx sizes it
- * to the orb's maximum, so the orb's morph never resizes it) and only its
- * `transform` animates. Brightness is driven per-frame from the microphone
- * level by Nub.tsx, writing `opacity` — the other free property. Nothing here
+ * Two elements. The outer one is spun by the compositor — from Nub.tsx through
+ * the Web Animations API rather than a CSS animation, because listening
+ * revolves with intent and processing coasts at half speed, and the only way
+ * to change a running animation's speed without the light jumping is
+ * `updatePlaybackRate`: halving a CSS `animation-duration` keeps the elapsed
+ * time, not the progress, so the band used to snap back through 36° at every
+ * key-up. Its opacity is presence — up as the orb wakes, away as it rests,
+ * never mounted or unmounted. The inner one carries the gradient and rides the
+ * voice through `--bar-voice`, written per frame by Nub.tsx. Nothing here
  * repaints; the light just turns.
- *
- * Two speeds: listening revolves with intent; processing coasts, the machine
- * thinking rather than hearing. The entrance is a one-shot fade layered onto
- * the spin — `backwards` so the light comes up rather than popping on.
  */
 .nub-aurora {
+  opacity: 0;
+  transition: opacity 240ms ease-out;
+  will-change: transform;
+}
+
+.nub-aurora[data-on='listening'],
+.nub-aurora[data-on='thinking'] {
+  opacity: 1;
+  transition: opacity 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.nub-aurora-light {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
   background: conic-gradient(
     from 200deg,
     rgba(129, 140, 248, 0) 0deg,
@@ -270,104 +346,139 @@ body {
     rgba(96, 165, 250, 0.55) 230deg,
     rgba(129, 140, 248, 0) 360deg
   );
-  animation:
-    nub-aurora-spin 7s linear infinite,
-    nub-aurora-in 320ms ease-out backwards;
-  will-change: transform;
+  /* The floor keeps the core alive through pauses in speech; the span is
+     what makes a syllable visibly *land* in the glass. */
+  opacity: calc(0.45 + 0.5 * var(--bar-voice, 0));
+  transition: opacity 90ms linear;
 }
 
-/* The revolution mirrors with the corner, so the light always rises from the
-   screen edge and sets into the panel. */
-.nub-stage[data-corner='bottomRight'] .nub-aurora {
-  animation-direction: reverse, normal;
+/* Processing: the machine is thinking, not hearing — the light coasts, dimmer. */
+.nub-aurora[data-on='thinking'] .nub-aurora-light {
+  opacity: 0.3;
+  transition: opacity 240ms ease-out;
 }
 
-/* Processing: the machine is thinking, not hearing — the light coasts. */
-.nub-orb[data-shape='shimmer'] .nub-aurora {
-  animation-duration: 14s, 320ms;
-}
-
-@keyframes nub-aurora-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes nub-aurora-in {
-  from {
-    opacity: 0;
-  }
-}
-
-/* The voice-lit rim: opacity is written per frame, this just smooths it. */
+/*
+ * The voice-lit rim: the disc's own edge as a level meter. Always mounted;
+ * present only while listening, and it fades away over the same beat the
+ * halo does rather than leaving on the frame the key comes up.
+ */
 .nub-rim {
+  opacity: 0;
+  transition: opacity 220ms ease-out;
+}
+
+.nub-rim[data-on='true'] {
+  opacity: calc(0.18 + 0.8 * var(--bar-voice, 0));
   transition: opacity 90ms linear;
 }
 
 /*
- * The pill's ambient halo — the desktop-light behind the capsule, and the
- * twin of `.nub-halo` below.
- *
- * **`position: absolute` is the load-bearing line.** Without it this span is a
- * static flex item in the pill's row, so it claims horizontal space of its own
- * and shoves the capsule sideways for exactly as long as a halo state lasts —
- * which is why the pill visibly jumped off-centre the moment you started
- * speaking, with the wash left behind on the empty side. It looked like the
- * *pill* had moved; nothing had moved but the flex line it sits on.
- *
- * Centred with `left: 50%` and a translate, and the translate is repeated in
- * every keyframe below. That duplication is deliberate: an animation's
- * `transform` replaces the base one outright, so a breathing halo centred by
- * transform alone would jump half its width sideways the moment it started —
- * the same trap the start/stop ring hit (see Bar.tsx).
- *
- * `left: 0; right: 0; margin-inline: auto` is the tidier-looking centring and
- * is *wrong here*: this row shrink-wraps the capsule, so the halo is far wider
- * than its containing block, and an over-constrained auto margin resolves to
- * zero and left-aligns. Measured, it sat 58 px right of the pill.
- *
- * Painted behind the capsule by DOM order — both are positioned with
- * `z-index: auto`, and this one comes first.
+ * The capsule's own rim, lit by the voice — the pill's twin of `.nub-rim`.
+ * An inset glow just inside the glass edge, so a syllable lands *in* the
+ * capsule as well as in the wash behind it. Inside the pill, which clips it
+ * to the capsule; only `opacity` ever changes.
  */
-.bar-halo {
+.bar-rim {
   position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
+  inset: 0;
   border-radius: 9999px;
-  filter: blur(14px);
   pointer-events: none;
-  opacity: 0.5;
+  box-shadow:
+    inset 0 0 6px 1px rgba(190, 199, 255, 0.5),
+    inset 0 0 1px rgba(255, 255, 255, 0.4);
+  opacity: 0;
+  transition: opacity 220ms ease-out;
+}
+
+.bar-rim[data-on='true'] {
+  opacity: calc(0.12 + 0.88 * var(--bar-voice, 0));
+  transition: opacity 90ms linear;
 }
 
 /*
- * While listening, the wash brightens with the voice rather than breathing on
- * a 2600 ms timer of its own. A halo pulsing to its own clock is motion that
- * means nothing — it kept moving through silences, and against a meter that
- * was also moving it read as two unrelated animations sharing a corner. The
- * renderer writes `--bar-voice` (0..1) each frame; the floor keeps the light
- * present when nobody is speaking.
+ * The ambient halo — the desktop-light behind the capsule (or around the
+ * screen corner, for the orb). A stack of three blurred washes, one per
+ * colour, that is mounted for as long as the capsule is and is never
+ * re-created: lighting a state is an opacity transition on the layer of that
+ * colour, and leaving one is the same transition back. It used to be one
+ * element mounted per state, which meant the listening wash appeared in a
+ * single frame when the key went down and was gone in a single frame when it
+ * came up — the one abrupt thing left in a dictation, and the most visible
+ * on a dark desktop.
+ *
+ * **`position: absolute` on the stack is the load-bearing line.** Without it
+ * the stack is a static flex item in the pill's row, claims horizontal space
+ * of its own and shoves the capsule sideways for exactly as long as a halo
+ * state lasts. It looked like the *pill* had moved; nothing had moved but the
+ * flex line it sits on.
+ *
+ * The centred anchor is `left: 50%` plus a translate. `left: 0; right: 0;
+ * margin-inline: auto` is the tidier-looking centring and is *wrong here*:
+ * this row shrink-wraps the capsule, so the stack is far wider than its
+ * containing block, and an over-constrained auto margin resolves to zero and
+ * left-aligns. Measured, it sat 58 px right of the pill.
+ *
+ * Each layer arrives by growing a little as it brightens — light spreading
+ * out from the capsule — and leaves by fading only. The listening layer's
+ * brightness rides the voice through `--bar-voice` on an inner span, so its
+ * arrival (the outer opacity, 260 ms) and its response to a syllable (the
+ * inner opacity, 90 ms) have separate clocks. Painted behind the capsule by
+ * DOM order — both are positioned with `z-index: auto`, and this comes first.
  */
-.bar-halo[data-live='true'] {
+.bar-halo-stack {
+  position: absolute;
+  pointer-events: none;
+  transition: width 180ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.bar-halo-stack[data-anchor='centre'] {
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.bar-halo {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  filter: blur(14px);
+  opacity: 0;
+  transform: scale(0.88);
+  transition:
+    opacity 220ms ease-out,
+    transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.bar-halo[data-on='true'] {
+  transform: scale(1);
+}
+
+.bar-halo[data-tone='listening'][data-on='true'] {
+  opacity: 1;
+  transition:
+    opacity 260ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.bar-halo-voice {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  /* The floor keeps the light present when nobody is speaking. */
   opacity: calc(0.26 + 0.44 * var(--bar-voice, 0));
   transition: opacity 90ms linear;
 }
 
-.bar-halo[data-flash='true'] {
-  /* Must land inside the 900 ms `inserted` hold — same budget as the nub's. */
+.bar-halo[data-tone='inserted'][data-on='true'] {
+  /* Must land inside the 900 ms `inserted` hold. */
   animation: bar-halo-flash 700ms ease-out both;
 }
 
-@keyframes bar-halo-breathe {
-  0%,
-  100% {
-    opacity: 0.32;
-    /* The centring translate must be restated — see .bar-halo. */
-    transform: translateX(-50%) scale(1);
-  }
-  50% {
-    opacity: 0.56;
-    transform: translateX(-50%) scale(1.05);
-  }
+.bar-halo[data-tone='error'][data-on='true'] {
+  opacity: 0.5;
+  transition:
+    opacity 260ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 @keyframes bar-halo-flash {
@@ -383,58 +494,19 @@ body {
 }
 
 /*
- * The corner halo — the pill's desktop-light, bent around a corner. Blurred
- * once, statically; only opacity and scale ever animate.
- */
-.nub-halo {
-  position: absolute;
-  border-radius: 9999px;
-  filter: blur(14px);
-  pointer-events: none;
-  opacity: 0.55;
-}
-
-.nub-halo[data-live='true'] {
-  animation: nub-halo-breathe 2600ms ease-in-out infinite;
-}
-
-.nub-halo[data-flash='true'] {
-  /* Must land inside the 900 ms `inserted` hold — see .bar-halo's flash. */
-  animation: nub-halo-flash 700ms ease-out both;
-}
-
-@keyframes nub-halo-breathe {
-  0%,
-  100% {
-    opacity: 0.4;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.75;
-    transform: scale(1.08);
-  }
-}
-
-@keyframes nub-halo-flash {
-  0% {
-    opacity: 0;
-  }
-  18% {
-    opacity: 0.85;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-
-/*
  * The start / stop flourish (settings: `barFlourish`).
  *
- * One ring, two directions. Starting, it blooms outward past the shape and
- * fades — the visual equivalent of the start chime, and the only confirmation
- * available to someone who is looking at the app they are dictating into rather
- * than at the pill. Stopping, it falls inward and lands on the shape, which
- * reads as the utterance being gathered up rather than dropped.
+ * One ring, two directions. Starting, it is the capsule's rim catching the
+ * light and letting it go — the visual equivalent of the start chime, and the
+ * only confirmation available to someone looking at the app they are
+ * dictating into rather than at the pill. Stopping, it brightens and settles,
+ * which reads as the utterance being gathered up rather than dropped.
+ *
+ * The ring follows the capsule's live size for its whole life (Flourish in
+ * Bar.tsx): it used to be drawn at the listening size from its first frame,
+ * so at the start of a dictation an 84 px ring sat around a capsule that was
+ * still 48 px wide — a second outline appearing beside the pill rather than
+ * the pill's own edge lighting up.
  *
  * The element is remounted for each ring (React keys it), because restarting a
  * CSS animation is otherwise a matter of forcing a reflow at exactly the right
@@ -451,24 +523,13 @@ body {
 }
 
 /*
- * Deliberately tight. Two earlier versions threw the ring out to 1.85× and
- * then 1.32×, and both read as a shockwave rather than a punctuation mark —
- * they pulled the eye away from the app being dictated into, which is the one
- * thing this must not do. A hair over the shape's own size is enough: what
- * registers in peripheral vision is that something moved at the edge, not how
- * far it went.
- *
- * The opacity is held up through the middle rather than fading linearly. The
- * growth is front-loaded — that is what makes it read as a push rather than a
- * swell — but pairing an eased scale with an eased fade spent most of the
- * ring's life at an opacity too low to see, so the two curves are separated.
- */
-/*
- * Start / stop now read as the capsule's own rim catching the light, not as a
- * ring detaching and flying outward. Opacity only, no scale: the expanding
- * ring was a second object appearing beside the pill at the exact moment the
- * pill itself was morphing, and two things moving apart at once is what made
- * beginning a dictation feel busy.
+ * Opacity only, no scale. Two earlier versions threw the ring out to 1.85×
+ * and then 1.32×, and both read as a shockwave rather than a punctuation
+ * mark — they pulled the eye away from the app being dictated into, which is
+ * the one thing this must not do. An expanding ring was also a second object
+ * appearing beside the pill at the exact moment the pill itself was morphing,
+ * and two things moving apart at once is what made beginning a dictation
+ * feel busy. What registers in peripheral vision is that the edge lit up.
  */
 @keyframes flourish-bloom {
   from {
@@ -542,29 +603,42 @@ body {
     transition: opacity 100ms linear;
   }
 
-  .bar-chip:hover,
-  .bar-chip:active {
-    transform: none;
-  }
-
+  /* The lights neither breathe nor bloom: each is a still, faint wash while
+     its state lasts. */
+  .bar-halo-stack,
   .bar-halo,
-  .bar-halo[data-live='true'],
-  .bar-halo[data-flash='true'] {
-    animation: none;
-  }
-
-  .nub-aurora {
-    animation: nub-aurora-in 120ms linear backwards;
-  }
-
-  .nub-rim {
+  .bar-halo-voice,
+  .bar-rim,
+  .nub-rim,
+  .nub-aurora,
+  .nub-aurora-light {
     transition: none;
   }
 
-  .nub-halo,
-  .nub-halo[data-live='true'],
-  .nub-halo[data-flash='true'] {
+  .bar-halo,
+  .bar-halo[data-on='true'] {
+    transform: none;
+  }
+
+  .bar-halo[data-tone][data-on='true'] {
     animation: none;
+    opacity: 0.3;
+  }
+
+  .bar-halo-voice {
+    opacity: 1;
+  }
+
+  .bar-rim[data-on='true'] {
+    opacity: 0.4;
+  }
+
+  .nub-rim[data-on='true'] {
+    opacity: 0.5;
+  }
+
+  .nub-aurora-light {
+    opacity: 0.4;
   }
 
   .nub-anchor,
@@ -584,7 +658,11 @@ body {
     opacity: 0;
   }
 
-  .bar-check-draw {
+  .bar-check-draw,
+  .bar-check-leave,
+  .bar-label,
+  .bar-label[data-leaving='true'],
+  .nub-tray[data-leaving='true'] {
     animation: none;
   }
 

@@ -1,15 +1,16 @@
 import { CheckPulse } from './BarCanvas'
 import { NubCanvas } from './NubCanvas'
-import { StatusDot } from './parts'
+import { HaloStack, StatusDot, type HaloState } from './parts'
 import type { BarCorner } from '@murmur/shared'
 
 import { useEffect, useRef } from 'react'
 
+import { LevelEnvelope } from './level'
 import {
   BAR_FLOURISH_BORDER,
   BAR_FLOURISH_GLOW,
-  BAR_HALO,
   BAR_SHADOW,
+  HANDOFF,
   NUB,
   type Flourish,
   type NubVisual,
@@ -36,10 +37,20 @@ import {
  * shapes, so hovering the orb produces exactly the pill's buttons with
  * exactly the pill's timing. The one piece of text that still lives here is
  * the error label, which has nowhere else to sit in a corner.
+ *
+ * And the same rule as the pill for its lights: the halo, the aurora and the
+ * rim are mounted for as long as the orb is, and a state lights or dims them
+ * through opacity transitions (bar.css). Nothing around the disc appears or
+ * disappears in a single frame.
  */
+
+/** One revolution of the aurora while listening; processing coasts at half. */
+const AURORA_SPIN_MS = 7_000
 
 export interface NubProps {
   visual: NubVisual
+  /** The previous drawing, folding away as the orb shrinks to rest. */
+  departing: NubVisual | null
   corner: BarCorner
   levelRef: React.RefObject<number>
   reducedMotion: boolean
@@ -49,16 +60,20 @@ export interface NubProps {
   clusterUp: boolean
   /** The ring to play, and a key that restarts it. `null` while none is due. */
   flourish: { kind: Flourish; key: number } | null
+  /** The rehearsal's ghost: no test id, no role — invisible to tooling too. */
+  rehearsal?: boolean
 }
 
 export function Nub({
   visual,
+  departing,
   corner,
   levelRef,
   reducedMotion,
   orbRef,
   clusterUp,
   flourish,
+  rehearsal = false,
 }: NubProps): React.JSX.Element {
   const left = corner === 'bottomLeft'
   // The corner the disc is centred on is the one it must *not* round.
@@ -66,45 +81,90 @@ export function Nub({
   const edge = { bottom: 0, ...(left ? { left: 0 } : { right: 0 }) }
 
   /**
-   * The aurora core and the voice-lit rim.
-   *
-   * Driven straight from the level ref at animation-frame rate, exactly the
-   * way the fan is — through refs, never through React state, because 30 Hz
-   * re-renders for something only these two elements can see would be the
-   * renderer's whole frame budget. Only `opacity` is written: the one
-   * property (with transform) the compositor plays without repainting.
+   * The voice, as `--bar-voice` on a box around everything here, once per
+   * frame while listening. The halo's wash, the aurora's core and the rim all
+   * read it — one smoothing, one clock, three lights moving as one. Through
+   * refs, never through React state: 30 Hz re-renders for something only
+   * these elements can see would be the renderer's whole frame budget.
    */
-  const auroraRef = useRef<HTMLSpanElement | null>(null)
-  const rimRef = useRef<HTMLSpanElement | null>(null)
-
+  const voiceRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
-    if (reducedMotion || visual.shape !== 'waveform') return
+    const box = voiceRef.current
+    if (!box || reducedMotion || visual.shape !== 'waveform') return
     let frame = 0
-    const step = (): void => {
-      frame = requestAnimationFrame(step)
-      const level = levelRef.current ?? 0
-      const aurora = auroraRef.current
-      const rim = rimRef.current
-      // The floor keeps the core alive through pauses in speech; the span is
-      // what makes a syllable visibly *land* in the glass.
-      if (aurora) aurora.style.opacity = (0.45 + level * 0.5).toFixed(3)
-      if (rim) rim.style.opacity = (0.18 + level * 0.8).toFixed(3)
+    let previous = 0
+    // Frame-rate independent and the same curve as the fan — see Capsule in
+    // Bar.tsx for why both of those matter.
+    const envelope = new LevelEnvelope()
+    const tick = (timestamp: number): void => {
+      frame = requestAnimationFrame(tick)
+      const dt = previous === 0 ? 16 : Math.min(100, timestamp - previous)
+      previous = timestamp
+      envelope.push(levelRef.current ?? 0)
+      box.style.setProperty('--bar-voice', envelope.advance(dt).toFixed(3))
     }
-    frame = requestAnimationFrame(step)
-    return () => cancelAnimationFrame(frame)
+    frame = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(frame)
+      box.style.removeProperty('--bar-voice')
+    }
   }, [visual.shape, levelRef, reducedMotion])
 
+  /**
+   * The aurora's spin, through the Web Animations API rather than CSS.
+   *
+   * Listening revolves at full speed and processing coasts at half, and the
+   * only way to change a running animation's speed without the light jumping
+   * is `updatePlaybackRate`: halving a CSS `animation-duration` keeps the
+   * elapsed time rather than the progress, so the band used to snap back
+   * through 36° at every key-up. Paused whenever the light is out — an idle
+   * orb schedules nothing at all — but never cancelled, so its phase carries
+   * from one dictation to the next.
+   */
+  const auroraRef = useRef<HTMLSpanElement | null>(null)
+  const spinRef = useRef<Animation | null>(null)
+  useEffect(() => {
+    const aurora = auroraRef.current
+    if (!aurora || reducedMotion || typeof aurora.animate !== 'function') return
+    const spin = aurora.animate([{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }], {
+      duration: AURORA_SPIN_MS,
+      iterations: Infinity,
+      // The revolution mirrors with the corner, so the light always rises
+      // from the screen edge and sets into the panel.
+      direction: left ? 'normal' : 'reverse',
+    })
+    spin.pause()
+    spinRef.current = spin
+    return () => {
+      spin.cancel()
+      spinRef.current = null
+    }
+  }, [left, reducedMotion])
+
+  const auroraOn =
+    visual.shape === 'waveform' ? 'listening' : visual.shape === 'shimmer' ? 'thinking' : null
+  useEffect(() => {
+    const spin = spinRef.current
+    if (!spin) return
+    if (auroraOn === null) {
+      // Let the light fade (bar.css) before the compositor stops turning it.
+      const timer = setTimeout(() => spin.pause(), HANDOFF.fadeMs + 40)
+      return () => clearTimeout(timer)
+    }
+    if (spin.playState !== 'running') spin.play()
+    spin.updatePlaybackRate(auroraOn === 'listening' ? 1 : 0.5)
+    return undefined
+  }, [auroraOn])
+
   /** The states that cast light on the desktop around the corner. */
-  const haloState =
+  const haloState: HaloState | null =
     visual.shape === 'waveform'
-      ? ('listening' as const)
+      ? 'listening'
       : visual.shape === 'check'
-        ? ('inserted' as const)
+        ? 'inserted'
         : visual.shape === 'message'
-          ? ('error' as const)
+          ? 'error'
           : null
-  /** The aurora runs while the machine is working; never at rest. */
-  const showAurora = visual.shape === 'waveform' || visual.shape === 'shimmer'
   const haloSize = NUB.activeRadius * 2 + 100
   const morph = reducedMotion
     ? 'opacity 120ms linear, background-color 120ms linear'
@@ -116,49 +176,52 @@ export function Nub({
         `box-shadow ${NUB.morphMs * 2}ms ease-out`,
       ].join(', ')
 
+  // The error label, or the one that is folding away.
+  const tray =
+    visual.shape === 'message' ? visual : departing?.shape === 'message' ? departing : null
+
   return (
-    <>
+    // `display: contents`: no box of its own, so nothing here is laid out any
+    // differently — but a custom property set on it still reaches every
+    // light inside.
+    <div ref={voiceRef} className="contents">
       {/* The quarter halo — the pill's desktop-light language, bent around a
-          corner: a blurred wash on the wallpaper itself, breathing while
-          listening, one green flash for the ✓, a warm smoulder for an error.
-          Centred ON the screen corner; the half that falls off-screen is
-          clipped where nobody can see the cut. */}
-      {haloState ? (
-        <span
-          aria-hidden="true"
-          className="nub-halo"
-          data-live={!reducedMotion && haloState === 'listening' ? 'true' : undefined}
-          data-flash={!reducedMotion && haloState === 'inserted' ? 'true' : undefined}
-          style={{
-            width: haloSize,
-            height: haloSize,
-            bottom: -haloSize / 2,
-            ...(left ? { left: -haloSize / 2 } : { right: -haloSize / 2 }),
-            background: `radial-gradient(circle, ${BAR_HALO[haloState]}, transparent 70%)`,
-            ...(reducedMotion ? { opacity: 0.3 } : null),
-          }}
-        />
-      ) : null}
+          corner: a blurred wash on the wallpaper itself, riding the voice
+          while listening, one green flash for the ✓, a warm smoulder for an
+          error. Centred ON the screen corner; the half that falls off-screen
+          is clipped where nobody can see the cut. */}
+      <HaloStack
+        state={haloState}
+        anchor="corner"
+        reducedMotion={reducedMotion}
+        geometry={{
+          width: haloSize,
+          height: haloSize,
+          bottom: -haloSize / 2,
+          ...(left ? { left: -haloSize / 2 } : { right: -haloSize / 2 }),
+        }}
+      />
 
       {/* The error label. Text does not fit inside a quarter-disc, so it rides
           in a capsule above the orb — the pill's material, like everything
           else. It yields to the cluster: a user reaching for Cancel mid-error
           wants the button, not to be told again what went wrong. */}
-      {visual.shape === 'message' && !clusterUp ? (
+      {tray && !clusterUp ? (
         <div
-          className={`nub-tray absolute flex items-center rounded-full px-3 py-1.5 ${
+          className={`nub-tray bar-label absolute flex items-center rounded-full px-3 py-1.5 ${
             left ? 'left-2.5' : 'right-2.5'
           }`}
+          data-leaving={tray === departing ? 'true' : undefined}
           style={{
-            bottom: visual.radius + 10,
-            background: visual.background,
-            border: `1px solid ${visual.border}`,
+            bottom: tray.radius + 10,
+            background: tray.background,
+            border: `1px solid ${tray.border}`,
             boxShadow: BAR_SHADOW,
             color: 'rgba(255,255,255,0.94)',
           }}
         >
           <span className="max-w-[260px] truncate text-[11px] font-medium leading-[18px]">
-            {visual.label}
+            {tray.label}
           </span>
         </div>
       ) : null}
@@ -167,31 +230,24 @@ export function Nub({
           orb clips its own overflow, and the whole point of the ring is that it
           leaves. */}
       {flourish ? (
-        <span
+        <NubFlourish
           key={flourish.key}
-          aria-hidden="true"
-          className="nub-flourish pointer-events-none absolute"
-          data-kind={flourish.kind}
-          style={{
-            ...edge,
-            width: visual.radius,
-            height: visual.radius,
-            borderRadius: radius,
-            border: `1.5px solid ${BAR_FLOURISH_BORDER}`,
-            boxShadow: BAR_FLOURISH_GLOW,
-            transformOrigin: left ? 'bottom left' : 'bottom right',
-          }}
+          kind={flourish.kind}
+          orbRef={orbRef}
+          left={left}
+          radius={radius}
+          edge={edge}
         />
       ) : null}
 
       <div
         ref={orbRef}
-        data-testid="bar-nub"
+        data-testid={rehearsal ? undefined : 'bar-nub'}
         data-shape={visual.shape}
         data-corner={corner}
-        role="status"
-        aria-live={visual.announce ? 'polite' : 'off'}
-        aria-label={visual.ariaLabel}
+        role={rehearsal ? undefined : 'status'}
+        aria-live={rehearsal ? undefined : visual.announce ? 'polite' : 'off'}
+        aria-label={rehearsal ? undefined : visual.ariaLabel}
         className="nub-orb absolute overflow-hidden"
         style={{
           ...edge,
@@ -211,22 +267,22 @@ export function Nub({
             around the screen corner, clipped by the disc. A square twice the
             orb's maximum radius, centred on the corner, spun by the compositor
             (transform only) — its size never changes, so the orb's own morph
-            never forces it to relayout. Brightness rides the voice (see the
-            energy loop above). */}
-        {showAurora ? (
-          <span
-            ref={auroraRef}
-            aria-hidden="true"
-            className="nub-aurora pointer-events-none absolute"
-            style={{
-              width: NUB.maxRadius * 2,
-              height: NUB.maxRadius * 2,
-              bottom: -NUB.maxRadius,
-              ...(left ? { left: -NUB.maxRadius } : { right: -NUB.maxRadius }),
-              opacity: visual.shape === 'shimmer' ? 0.3 : reducedMotion ? 0.4 : 0.45,
-            }}
-          />
-        ) : null}
+            never forces it to relayout. Always mounted; `data-on` is what
+            lights it (bar.css), and the inner span rides the voice. */}
+        <span
+          ref={auroraRef}
+          aria-hidden="true"
+          className="nub-aurora pointer-events-none absolute"
+          data-on={auroraOn ?? undefined}
+          style={{
+            width: NUB.maxRadius * 2,
+            height: NUB.maxRadius * 2,
+            bottom: -NUB.maxRadius,
+            ...(left ? { left: -NUB.maxRadius } : { right: -NUB.maxRadius }),
+          }}
+        >
+          <span className="nub-aurora-light" />
+        </span>
 
         {/* The pill's two glass coats, bent around the corner. */}
         <span
@@ -250,25 +306,24 @@ export function Nub({
 
         <NubInterior
           visual={visual}
+          departing={departing}
           levelRef={levelRef}
           reducedMotion={reducedMotion}
           left={left}
         />
 
         {/* The rim, lit by the voice: the disc's own edge as a level meter.
-            Sat over the interior so the fan appears to glow through it. */}
-        {visual.shape === 'waveform' ? (
-          <span
-            ref={rimRef}
-            aria-hidden="true"
-            className="nub-rim pointer-events-none absolute inset-0"
-            style={{
-              borderRadius: radius,
-              border: '1.5px solid rgba(176,186,255,0.95)',
-              opacity: reducedMotion ? 0.5 : 0.18,
-            }}
-          />
-        ) : null}
+            Sat over the interior so the fan appears to glow through it.
+            Always mounted; present only while listening (bar.css). */}
+        <span
+          aria-hidden="true"
+          className="nub-rim pointer-events-none absolute inset-0"
+          data-on={visual.shape === 'waveform' ? 'true' : undefined}
+          style={{
+            borderRadius: radius,
+            border: '1.5px solid rgba(176,186,255,0.95)',
+          }}
+        />
 
         {/* The state lights tuck into the corner itself, where the orb is
             solid at every radius it ever takes: hands-free and command mode
@@ -293,7 +348,60 @@ export function Nub({
           />
         ) : null}
       </div>
-    </>
+    </div>
+  )
+}
+
+/**
+ * The orb's start / stop ring, following the disc's live radius for its
+ * whole life — the same fix as the pill's ring (FlourishRing in Bar.tsx): a
+ * ring drawn at the listening radius from its first frame sat outside a disc
+ * that was still growing out of the corner.
+ */
+function NubFlourish({
+  kind,
+  orbRef,
+  left,
+  radius,
+  edge,
+}: {
+  kind: Flourish
+  orbRef: React.RefObject<HTMLDivElement | null>
+  left: boolean
+  radius: string
+  edge: React.CSSProperties
+}): React.JSX.Element {
+  const ref = useRef<HTMLSpanElement | null>(null)
+
+  useEffect(() => {
+    let frame = 0
+    const follow = (): void => {
+      frame = requestAnimationFrame(follow)
+      const orb = orbRef.current
+      const ring = ref.current
+      if (!orb || !ring) return
+      const style = getComputedStyle(orb)
+      ring.style.width = style.width
+      ring.style.height = style.height
+    }
+    follow()
+    return () => cancelAnimationFrame(frame)
+  }, [orbRef])
+
+  return (
+    <span
+      ref={ref}
+      aria-hidden="true"
+      className="nub-flourish pointer-events-none absolute"
+      data-kind={kind}
+      style={{
+        ...edge,
+        borderRadius: radius,
+        border: `1.5px solid ${BAR_FLOURISH_BORDER}`,
+        boxShadow: BAR_FLOURISH_GLOW,
+        transformOrigin: left ? 'bottom left' : 'bottom right',
+      }}
+    />
   )
 }
 
@@ -307,31 +415,36 @@ export function Nub({
  */
 function NubInterior({
   visual,
+  departing,
   levelRef,
   reducedMotion,
   left,
 }: {
   visual: NubVisual
+  departing: NubVisual | null
   levelRef: React.RefObject<number>
   reducedMotion: boolean
   left: boolean
 }): React.JSX.Element | null {
-  // The resting sliver is empty glass, as the pill's is — the ring is the
-  // whole idle statement, and an empty interior is also a free one: no canvas
-  // is mounted, so an idle orb schedules nothing at all.
-  if (visual.shape === 'dots') return null
-
   // Far enough from the corner to sit in the body of the disc, close enough
   // that a 14 px glyph still clears the arc at `activeRadius`.
   const diagonal = { bottom: 8, ...(left ? { left: 8 } : { right: 8 }) }
 
-  if (visual.shape === 'check') {
-    return (
-      <span className="absolute" style={diagonal}>
-        <CheckPulse reducedMotion={reducedMotion} />
-      </span>
-    )
+  // The resting sliver is empty glass, as the pill's is — the ring is the
+  // whole idle statement, and an empty interior is also a free one: no canvas
+  // is mounted, so an idle orb schedules nothing at all. A ✓ that was there a
+  // moment ago gets its beat to leave.
+  if (visual.shape === 'dots') {
+    if (departing?.shape === 'check') {
+      return (
+        <span className="absolute" style={diagonal}>
+          <CheckPulse reducedMotion={reducedMotion} leaving />
+        </span>
+      )
+    }
+    return null
   }
+
   if (visual.shape === 'message') {
     return (
       <svg
@@ -351,33 +464,50 @@ function NubInterior({
     )
   }
   if (reducedMotion) {
+    if (visual.shape === 'check') {
+      return (
+        <span className="absolute" style={diagonal}>
+          <CheckPulse reducedMotion />
+        </span>
+      )
+    }
     return <StaticArc shape={visual.shape} left={left} />
   }
   return (
-    <span
-      aria-hidden="true"
-      className="absolute bottom-0"
-      // The canvas only ever draws the bottom-left case; the other corner is
-      // this one flip. The fan is near enough symmetric for it to be invisible,
-      // and nothing mirrored here carries text.
-      //
-      // The anchoring has to move with it. The canvas is wider than the orb and
-      // is clipped by it, and its polar origin is its own bottom-*left* pixel:
-      // pinned `left: 0` and flipped about the left edge, that origin swings out
-      // of the orb entirely and the whole fan is clipped away. Pin the edge the
-      // corner is on, and mirror about that same edge.
-      style={{
-        ...(left ? { left: 0 } : { right: 0 }),
-        transform: left ? undefined : 'scaleX(-1)',
-        transformOrigin: left ? 'bottom left' : 'bottom right',
-      }}
-    >
-      <NubCanvas
-        shape={visual.shape}
-        levelRef={levelRef}
-        epoch={visual.shape === 'waveform' ? 1 : 0}
-      />
-    </span>
+    <>
+      {/* The canvas keeps this slot across fan → arc → ✓, so the hand-offs
+          inside it are drawn by one instance: the rays sink into the arc, and
+          the arc fades as the ✓ grows. */}
+      <span
+        aria-hidden="true"
+        className="absolute bottom-0"
+        // The canvas only ever draws the bottom-left case; the other corner is
+        // this one flip. The fan is near enough symmetric for it to be invisible,
+        // and nothing mirrored here carries text.
+        //
+        // The anchoring has to move with it. The canvas is wider than the orb and
+        // is clipped by it, and its polar origin is its own bottom-*left* pixel:
+        // pinned `left: 0` and flipped about the left edge, that origin swings out
+        // of the orb entirely and the whole fan is clipped away. Pin the edge the
+        // corner is on, and mirror about that same edge.
+        style={{
+          ...(left ? { left: 0 } : { right: 0 }),
+          transform: left ? undefined : 'scaleX(-1)',
+          transformOrigin: left ? 'bottom left' : 'bottom right',
+        }}
+      >
+        <NubCanvas
+          shape={visual.shape}
+          levelRef={levelRef}
+          epoch={visual.shape === 'waveform' ? 1 : 0}
+        />
+      </span>
+      {visual.shape === 'check' ? (
+        <span className="absolute" style={diagonal}>
+          <CheckPulse reducedMotion={reducedMotion} />
+        </span>
+      ) : null}
+    </>
   )
 }
 

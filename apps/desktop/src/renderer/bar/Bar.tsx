@@ -13,11 +13,11 @@ import { useReducedMotion } from '../hooks/useReducedMotion'
 import { BarCanvas, CheckPulse } from './BarCanvas'
 import { LevelEnvelope, waveOffsets } from './level'
 import { Nub } from './Nub'
+import { HaloStack, type HaloState } from './parts'
 import {
   BAR,
   BAR_FLOURISH_BORDER,
   BAR_FLOURISH_GLOW,
-  BAR_HALO,
   BAR_IDLE_BACKGROUND,
   BAR_IDLE_BORDER,
   BAR_SHADOW,
@@ -27,9 +27,13 @@ import {
   describeCluster,
   describeNub,
   flourishFor,
+  HANDOFF,
   HOVER_ZONE,
   isBarVisible,
   NUB,
+  WARMUP,
+  warmupSequence,
+  type BarShape,
   type BarVisual,
   type ClusterAction,
   type ClusterButton,
@@ -218,19 +222,35 @@ export function Bar(): React.JSX.Element | null {
   }, [menuOpen])
 
   const showCluster = hovered || menuOpen
-  const visual = useMemo(() => describeBar(event, recording), [event, recording])
+  const visible = isBarVisible(visibility, event, recording)
+  // The capsule keeps its last look while it leaves. `event` settles to idle
+  // on the same tick `visible` drops, so without this the ✓ vanished and the
+  // capsule shrank to the sliver *while* sinking — two motions telling two
+  // stories. Frozen at the last visible event, the exit is one motion.
+  const [lastVisible, setLastVisible] = useState(event)
+  if (visible && lastVisible !== event) setLastVisible(event)
+  const shown = visible ? event : lastVisible
+  const visual = useMemo(() => describeBar(shown, recording), [shown, recording])
   // Hover deliberately does not grow the orb: the cluster is the hover
   // response for both shapes, and two answers to one gesture is one too many.
-  const nubVisual = useMemo(() => describeNub(event, false, recording), [event, recording])
+  const nubVisual = useMemo(() => describeNub(shown, false, recording), [shown, recording])
   const cluster = useMemo(() => describeCluster(event), [event])
-  const visible = isBarVisible(visibility, event, recording)
-  // The states that cast light on the desktop behind the pill. `event` is the
+  // The states that cast light on the desktop behind the pill. `shown` is the
   // presenter's *held* event, so `inserted` persists long enough for the
   // halo's flash to complete inside it.
-  const haloState =
-    event.state === 'listening' || event.state === 'inserted' || event.state === 'error'
-      ? event.state
-      : null
+  const haloState = haloStateFor(shown)
+  // The ✓ or the error label, kept for a beat after the state has moved on so
+  // it can fold away with the capsule (HANDOFF.leaveMs) instead of vanishing.
+  const departing = useDeparture(visual, reducedMotion ? 0 : HANDOFF.leaveMs)
+  const nubDeparting = useDeparture(nubVisual, reducedMotion ? 0 : HANDOFF.leaveMs)
+
+  // The start-up rehearsal (WARMUP): every drawing once, invisibly, so the
+  // first real dictation finds its GPU pipelines already compiled.
+  const [warming, setWarming] = useState(true)
+  const onWarmedUp = useCallback(() => {
+    setWarming(false)
+    window.murmur.bar.warmedUp()
+  }, [])
 
   // -- entrance / exit -------------------------------------------------------
   // `visible` flips instantly; `present` lingers for EXIT_MS so the capsule can
@@ -382,7 +402,15 @@ export function Bar(): React.JSX.Element | null {
     }
   }, [setInteractive, visible])
 
-  if (!visible && !present) return null
+  if (!visible && !present) {
+    // Nothing to show — but the rehearsal still needs a stage. Main lends a
+    // fully transparent window for exactly this (WindowManager.beginBarWarmup).
+    return warming ? (
+      <div className="relative h-full w-full">
+        <Warmup style={style} corner={corner} reducedMotion={reducedMotion} onDone={onWarmedUp} />
+      </div>
+    ) : null
+  }
 
   const onClusterAction = (action: ClusterAction): void => {
     switch (action) {
@@ -424,6 +452,14 @@ export function Bar(): React.JSX.Element | null {
         data-corner={corner}
         data-leaving={visible ? undefined : 'true'}
       >
+        {warming ? (
+          <Warmup
+            style="corner"
+            corner={corner}
+            reducedMotion={reducedMotion}
+            onDone={onWarmedUp}
+          />
+        ) : null}
         {/* The window hangs NUB.overhang below the screen so macOS's own
             window-corner rounding falls off the panel (see bar-layout.ts).
             This box trims that overhang away, so everything inside anchors to
@@ -444,6 +480,7 @@ export function Bar(): React.JSX.Element | null {
 
           <Nub
             visual={nubVisual}
+            departing={nubDeparting}
             corner={corner}
             levelRef={levelRef}
             reducedMotion={reducedMotion}
@@ -496,6 +533,9 @@ export function Bar(): React.JSX.Element | null {
       className="bar-stage relative flex h-full w-full flex-col items-center justify-end"
       data-leaving={visible ? undefined : 'true'}
     >
+      {warming ? (
+        <Warmup style="pill" corner={corner} reducedMotion={reducedMotion} onDone={onWarmedUp} />
+      ) : null}
       {menuOpen ? (
         <MicMenu
           panelRef={panelRef}
@@ -530,115 +570,17 @@ export function Bar(): React.JSX.Element | null {
       {/* Pill and cluster occupy the same spot and cross-fade. Stacked rather
           than swapped so neither reflows the other on the way in or out. */}
       <div className="relative flex items-end justify-center" style={{ height: cluster.height }}>
-        {haloState ? (
-          <Halo
-            state={haloState}
-            width={visual.width}
-            pillHeight={visual.height}
-            live={haloState === 'listening' && !reducedMotion}
-            levelRef={levelRef}
-            reducedMotion={reducedMotion}
-          />
-        ) : null}
-
-        <div
-          ref={pillRef}
-          data-testid="bar-pill"
-          data-state={event.state}
-          data-shape={visual.shape}
-          role="status"
-          aria-live={visual.announce ? 'polite' : 'off'}
-          aria-label={visual.ariaLabel}
-          className="bar-pill relative flex items-center justify-center overflow-hidden rounded-full"
-          style={{
-            width: visual.width,
-            height: visual.height,
-            background: visual.background,
-            border: `1px solid ${visual.border}`,
-            boxShadow: visual.glow ? `${BAR_SHADOW}, ${visual.glow}` : BAR_SHADOW,
-            // Deliberately NO backdrop-filter, here or on the cluster chips.
-            // In a transparent Electron window it can only sample the window's
-            // *own* content — behind this capsule that is empty transparency,
-            // so it blurs nothing and shows nothing, yet still drags the
-            // compositor through the full backdrop chain on every animated
-            // frame. Five of these ran during the hover swap and the swap
-            // visibly hitched. Real desktop vibrancy needs the native
-            // NSVisualEffectView; until then the sheen layers below are the
-            // glass, and they are free.
-            color: 'rgba(255,255,255,0.94)',
-            // Out of the way while the cluster is up — but still laid out, so
-            // the row keeps its position and the fade has something to fade.
-            opacity: showCluster ? 0 : 1,
-            pointerEvents: showCluster ? 'none' : 'auto',
-            transition: reducedMotion
-              ? `opacity ${CLUSTER.fadeMs}ms linear`
-              : [
-                  // A pure decelerate, not the overshooting spring this had.
-                  // With four different active widths the bounce fired four
-                  // times per dictation and read as fidgeting; even with one
-                  // width, a capsule that springs past its size and settles
-                  // back draws attention to the container rather than to the
-                  // voice inside it.
-                  `width ${BAR.morphMs}ms cubic-bezier(0.32,0.72,0,1)`,
-                  `height ${BAR.morphMs}ms cubic-bezier(0.32,0.72,0,1)`,
-                  `background-color ${BAR.morphMs}ms ease-out`,
-                  `border-color ${BAR.morphMs}ms ease-out`,
-                  // The glow blooms and fades slower than the morph, so a state
-                  // change reads as a wash of colour rather than a switch.
-                  `box-shadow ${BAR.morphMs * 2}ms ease-out`,
-                  `opacity ${CLUSTER.fadeMs}ms ease-out`,
-                ].join(', '),
-          }}
-        >
-          {/* Glass, in two coats: a vertical sheen that lights the top edge
-              and seats the bottom, then a soft key light falling from above.
-              Together they read as curvature; either alone reads as a flat
-              fill with a stripe on it. */}
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 rounded-full"
-            style={{
-              background:
-                'linear-gradient(to bottom, rgba(255,255,255,0.11), rgba(255,255,255,0.02) 46%, rgba(0,0,0,0.10))',
-            }}
-          />
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 rounded-full"
-            style={{
-              background:
-                'radial-gradient(120% 140% at 50% -30%, rgba(255,255,255,0.13), transparent 55%)',
-            }}
-          />
-          <div className="relative flex min-w-0 max-w-full items-center justify-center">
-            <BarInterior visual={visual} levelRef={levelRef} reducedMotion={reducedMotion} />
-          </div>
-          {visual.recording ? <RecordingDot /> : null}
-          {visual.handsFree ? <HandsFreeDot /> : null}
-          {visual.command ? <CommandDot /> : null}
-        </div>
-
-        {/* The start / stop ring, remounted per flourish (the key). An outer
-            span carries the centring translate; the inner one animates scale —
-            composed on one element the keyframes' transform would overwrite
-            the translate and throw the ring half a pill-width sideways. */}
-        {flourish ? (
-          <span
-            key={flourish.key}
-            aria-hidden="true"
-            className="pointer-events-none absolute bottom-0 left-1/2 -translate-x-1/2"
-            style={{ width: visual.width, height: visual.height }}
-          >
-            <span
-              className="bar-flourish block h-full w-full rounded-full"
-              data-kind={flourish.kind}
-              style={{
-                border: `1.5px solid ${BAR_FLOURISH_BORDER}`,
-                boxShadow: BAR_FLOURISH_GLOW,
-              }}
-            />
-          </span>
-        ) : null}
+        <Capsule
+          visual={visual}
+          departing={departing}
+          state={shown.state}
+          haloState={haloState}
+          flourish={flourish}
+          levelRef={levelRef}
+          reducedMotion={reducedMotion}
+          pillRef={pillRef}
+          faded={showCluster}
+        />
 
         {clusterPresent ? (
           <Cluster
@@ -654,46 +596,63 @@ export function Bar(): React.JSX.Element | null {
   )
 }
 
+/** The states that cast light on the desktop around the capsule. */
+function haloStateFor(event: DictationEvent): HaloState | null {
+  return event.state === 'listening' || event.state === 'inserted' || event.state === 'error'
+    ? event.state
+    : null
+}
+
 /**
- * The ambient wash behind the capsule (see {@link BAR_HALO}).
+ * The capsule and the light around it: halo, glass, rim, interior, ring.
  *
- * A blurred radial span, wider than the pill, sitting on the transparent
- * window — so the light lands on the user's actual desktop. Breathing is CSS
- * (`bar-halo`), gated per state: listening breathes, the ✓ is a single flash
- * timed inside the inserted hold, an error smoulders without animating.
- * Under Reduce Motion it is a faint static glow.
+ * One component, so the start-up rehearsal ({@link Warmup}) can draw exactly
+ * what a dictation draws — the same elements with the same styles — and so
+ * compile the same GPU pipelines. Everything a dictation *shows* is here;
+ * everything it *does* (hover, the cluster, the menu) stays in {@link Bar}.
  */
-function Halo({
+function Capsule({
+  visual,
+  departing,
   state,
-  width,
-  pillHeight,
-  live,
+  haloState,
+  flourish,
   levelRef,
   reducedMotion,
+  pillRef,
+  faded,
+  rehearsal = false,
 }: {
-  state: keyof typeof BAR_HALO
-  width: number
-  /** The capsule this is lighting, so the wash can be centred on it. */
-  pillHeight: number
-  /** Drive the brightness from the microphone rather than from a timer. */
-  live: boolean
+  visual: BarVisual
+  /** The previous interior, folding away — see {@link useDeparture}. */
+  departing: BarVisual | null
+  state: DictationEvent['state']
+  haloState: HaloState | null
+  flourish: { kind: Flourish; key: number } | null
   levelRef: React.RefObject<number>
   reducedMotion: boolean
+  /** The capsule element — Bar.tsx hit-tests the pointer against it. */
+  pillRef: React.RefObject<HTMLDivElement | null>
+  /** Out of the way while the cluster is up. */
+  faded: boolean
+  /** The rehearsal's ghost: no test id, no role — invisible to tooling too. */
+  rehearsal?: boolean
 }): React.JSX.Element {
-  const ref = useRef<HTMLSpanElement | null>(null)
+  const voiceRef = useRef<HTMLDivElement | null>(null)
 
   /**
-   * Write the voice level onto the element as a custom property, once per
-   * frame, while listening.
+   * The voice, as a CSS variable on this box, once per frame while listening.
    *
-   * Through a ref and a raw rAF rather than React state for the same reason
-   * the waveform is a canvas: this updates 60 times a second and nothing about
-   * the tree depends on it. The value is smoothed on the way in — the raw
-   * meter is jumpy enough that a light tracking it exactly would flicker
-   * rather than glow.
+   * The halo's brightness and the rim's glow both read `--bar-voice`: one
+   * smoothing, one clock, two lights moving as one. Through a ref and a raw
+   * rAF rather than React state for the same reason the wave is a canvas:
+   * this updates sixty times a second and nothing about the tree depends on
+   * it. The value is smoothed on the way in — the raw meter is jumpy enough
+   * that a light tracking it exactly would flicker rather than glow.
    */
   useEffect(() => {
-    if (!live) return
+    const box = voiceRef.current
+    if (!box || reducedMotion || haloState !== 'listening') return
     let frame = 0
     let previous = 0
     // The same envelope the canvas smooths the wave with, for two reasons.
@@ -712,33 +671,328 @@ function Halo({
       const dt = previous === 0 ? 16 : Math.min(100, timestamp - previous)
       previous = timestamp
       envelope.push(levelRef.current ?? 0)
-      ref.current?.style.setProperty('--bar-voice', envelope.advance(dt).toFixed(3))
+      box.style.setProperty('--bar-voice', envelope.advance(dt).toFixed(3))
     }
     frame = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(frame)
+      // Back to the floor, so the lights fade from wherever the voice left
+      // them to their resting value rather than holding the last syllable.
+      box.style.removeProperty('--bar-voice')
+    }
+  }, [haloState, levelRef, reducedMotion])
+
+  return (
+    <div ref={voiceRef} className="relative flex h-full items-end justify-center">
+      <HaloStack
+        state={haloState}
+        anchor="centre"
+        reducedMotion={reducedMotion}
+        geometry={{
+          width: visual.width + BAR.haloSpreadX,
+          height: BAR.haloHeight,
+          // Centred *on the capsule*, which sits at the bottom of this row and
+          // is shorter than the halo — so the light spills evenly above and
+          // below it rather than hanging off one edge. Horizontal centring is
+          // the CSS's job; only this axis needs the pill's size.
+          bottom: (visual.height - BAR.haloHeight) / 2,
+        }}
+      />
+
+      <div
+        ref={pillRef}
+        data-testid={rehearsal ? undefined : 'bar-pill'}
+        data-state={state}
+        data-shape={visual.shape}
+        role={rehearsal ? undefined : 'status'}
+        aria-live={rehearsal ? undefined : visual.announce ? 'polite' : 'off'}
+        aria-label={rehearsal ? undefined : visual.ariaLabel}
+        className="bar-pill relative flex items-center justify-center overflow-hidden rounded-full"
+        style={{
+          width: visual.width,
+          height: visual.height,
+          background: visual.background,
+          border: `1px solid ${visual.border}`,
+          boxShadow: visual.glow ? `${BAR_SHADOW}, ${visual.glow}` : BAR_SHADOW,
+          // Deliberately NO backdrop-filter, here or on the cluster chips.
+          // In a transparent Electron window it can only sample the window's
+          // *own* content — behind this capsule that is empty transparency,
+          // so it blurs nothing and shows nothing, yet still drags the
+          // compositor through the full backdrop chain on every animated
+          // frame. Five of these ran during the hover swap and the swap
+          // visibly hitched. Real desktop vibrancy needs the native
+          // NSVisualEffectView; until then the sheen layers below are the
+          // glass, and they are free.
+          color: 'rgba(255,255,255,0.94)',
+          // Out of the way while the cluster is up — but still laid out, so
+          // the row keeps its position and the fade has something to fade.
+          opacity: faded ? 0 : 1,
+          pointerEvents: faded ? 'none' : 'auto',
+          transition: reducedMotion
+            ? `opacity ${CLUSTER.fadeMs}ms linear`
+            : [
+                // A pure decelerate, not the overshooting spring this had.
+                // With four different active widths the bounce fired four
+                // times per dictation and read as fidgeting; even with one
+                // width, a capsule that springs past its size and settles
+                // back draws attention to the container rather than to the
+                // voice inside it.
+                `width ${BAR.morphMs}ms cubic-bezier(0.32,0.72,0,1)`,
+                `height ${BAR.morphMs}ms cubic-bezier(0.32,0.72,0,1)`,
+                `background-color ${BAR.morphMs}ms ease-out`,
+                `border-color ${BAR.morphMs}ms ease-out`,
+                // The glow blooms and fades slower than the morph, so a state
+                // change reads as a wash of colour rather than a switch.
+                `box-shadow ${BAR.morphMs * 2}ms ease-out`,
+                `opacity ${CLUSTER.fadeMs}ms ease-out`,
+              ].join(', '),
+        }}
+      >
+        {/* Glass, in two coats: a vertical sheen that lights the top edge
+            and seats the bottom, then a soft key light falling from above.
+            Together they read as curvature; either alone reads as a flat
+            fill with a stripe on it. */}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 rounded-full"
+          style={{
+            background:
+              'linear-gradient(to bottom, rgba(255,255,255,0.11), rgba(255,255,255,0.02) 46%, rgba(0,0,0,0.10))',
+          }}
+        />
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 rounded-full"
+          style={{
+            background:
+              'radial-gradient(120% 140% at 50% -30%, rgba(255,255,255,0.13), transparent 55%)',
+          }}
+        />
+        {/* The rim, lit by the voice: the glass edge itself as a level meter. */}
+        <span
+          aria-hidden="true"
+          className="bar-rim"
+          data-on={visual.shape === 'waveform' ? 'true' : undefined}
+        />
+        <div className="relative flex min-w-0 max-w-full items-center justify-center">
+          <BarInterior
+            visual={visual}
+            departing={departing}
+            levelRef={levelRef}
+            reducedMotion={reducedMotion}
+          />
+        </div>
+        {visual.recording ? <RecordingDot /> : null}
+        {visual.handsFree ? <HandsFreeDot /> : null}
+        {visual.command ? <CommandDot /> : null}
+      </div>
+
+      {flourish ? <FlourishRing key={flourish.key} kind={flourish.kind} pillRef={pillRef} /> : null}
+    </div>
+  )
+}
+
+/**
+ * The start / stop ring — the capsule's rim catching the light (bar.css).
+ *
+ * It follows the capsule's live size for its whole life. The capsule is
+ * mid-morph when the start ring appears, and a ring drawn at the listening
+ * size from its first frame sat around a capsule still 48 px wide: a second
+ * outline beside the pill, not the pill's edge lighting up. Read off the
+ * computed style rather than a bounding rect, which the stage's entrance
+ * transform would scale twice.
+ *
+ * An outer span carries the centring translate; the inner one animates —
+ * composed on one element the keyframes would overwrite the translate and
+ * throw the ring half a pill-width sideways.
+ */
+function FlourishRing({
+  kind,
+  pillRef,
+}: {
+  kind: Flourish
+  pillRef: React.RefObject<HTMLDivElement | null>
+}): React.JSX.Element {
+  const ref = useRef<HTMLSpanElement | null>(null)
+
+  useEffect(() => {
+    let frame = 0
+    const follow = (): void => {
+      frame = requestAnimationFrame(follow)
+      const pill = pillRef.current
+      const ring = ref.current
+      if (!pill || !ring) return
+      const style = getComputedStyle(pill)
+      ring.style.width = style.width
+      ring.style.height = style.height
+    }
+    follow()
     return () => cancelAnimationFrame(frame)
-  }, [live, levelRef])
+  }, [pillRef])
 
   return (
     <span
       ref={ref}
       aria-hidden="true"
-      className="bar-halo"
-      data-live={live ? 'true' : undefined}
-      data-flash={!reducedMotion && state === 'inserted' ? 'true' : undefined}
-      style={{
-        width: width + BAR.haloSpreadX,
-        height: BAR.haloHeight,
-        // Centred *on the capsule*, which sits at the bottom of this row and is
-        // shorter than the halo — so the light spills evenly above and below it
-        // rather than hanging off one edge. Horizontal centring is the CSS's
-        // job; only this axis needs the pill's size.
-        bottom: (pillHeight - BAR.haloHeight) / 2,
-        // Fully transparent well inside the box — see .bar-halo for why the
-        // edge of this gradient is load-bearing and not just taste.
-        background: `radial-gradient(closest-side, ${BAR_HALO[state]}, transparent 66%)`,
-        ...(reducedMotion ? { opacity: 0.3 } : null),
-      }}
-    />
+      className="pointer-events-none absolute bottom-0 left-1/2 -translate-x-1/2"
+    >
+      <span
+        className="bar-flourish block h-full w-full rounded-full"
+        data-kind={kind}
+        style={{
+          border: `1.5px solid ${BAR_FLOURISH_BORDER}`,
+          boxShadow: BAR_FLOURISH_GLOW,
+        }}
+      />
+    </span>
+  )
+}
+
+/**
+ * The previous drawing, kept for `holdMs` after it is replaced by nothing —
+ * so a ✓ or an error label can fold away while the capsule shrinks to rest,
+ * instead of vanishing on the frame the state changes.
+ *
+ * Only a departure *to rest* is held. A new utterance interrupting a held ✓
+ * has a wave to show, and the wave wins the interior outright.
+ *
+ * Adopted during render, not in an effect: an effect would paint one frame
+ * without the departing drawing first, and the interior would blink.
+ */
+function useDeparture<T extends { shape: BarShape }>(current: T, holdMs: number): T | null {
+  // The previous value lives in state rather than a ref because it is read
+  // during render — React's "information from previous renders" pattern.
+  const [tracked, setTracked] = useState<{ current: T; departure: T | null }>({
+    current,
+    departure: null,
+  })
+  if (tracked.current !== current) {
+    const before = tracked.current
+    const leaves =
+      holdMs > 0 &&
+      current.shape === 'dots' &&
+      (before.shape === 'check' || before.shape === 'message')
+    // A fresh drawing of the same shape — idle announced twice, as happens
+    // when the machine's own reset lands on the frame the held ✓ expires —
+    // must not wipe a departure that is mid-flight.
+    const departure = leaves ? before : before.shape === current.shape ? tracked.departure : null
+    setTracked({ current, departure })
+  }
+  const departure = tracked.current === current ? tracked.departure : null
+  useEffect(() => {
+    if (departure === null) return
+    const timer = setTimeout(
+      () =>
+        setTracked((state) =>
+          state.departure === departure ? { ...state, departure: null } : state,
+        ),
+      holdMs,
+    )
+    return () => clearTimeout(timer)
+  }, [departure, holdMs])
+  return departure
+}
+
+/** One resting event, so a memo keyed on it is stable between renders. */
+const RESTING: DictationEvent = { state: 'idle' }
+
+/**
+ * The start-up rehearsal (WARMUP in visual.ts).
+ *
+ * Plays every state the indicator can be in, once, through the real
+ * {@link Capsule} or {@link Nub} at an opacity nobody can see, so each drawing
+ * is rasterised — and its GPU pipeline compiled — before the first real key
+ * press. Laid over the resting pill's own spot, so the ghost's few pixels of
+ * spill land where the eye already expects a capsule.
+ */
+function Warmup({
+  style,
+  corner,
+  reducedMotion,
+  onDone,
+}: {
+  style: BarStyle
+  corner: BarCorner
+  reducedMotion: boolean
+  onDone: () => void
+}): React.JSX.Element | null {
+  const steps = useMemo(() => warmupSequence(), [])
+  const [index, setIndex] = useState<number | null>(null)
+  const levelRef = useRef(0.6)
+  const pillRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const timers: ReturnType<typeof setTimeout>[] = []
+    let at = WARMUP.delayMs
+    steps.forEach((step, i) => {
+      timers.push(setTimeout(() => setIndex(i), at))
+      at += step.ms
+    })
+    timers.push(setTimeout(() => onDone(), at))
+    return () => timers.forEach(clearTimeout)
+  }, [steps, onDone])
+
+  const step = index === null ? null : (steps[index] ?? null)
+  const event = step?.event ?? RESTING
+  const visual = useMemo(() => describeBar(event), [event])
+  const nubVisual = useMemo(() => describeNub(event), [event])
+  const departing = useDeparture(visual, HANDOFF.leaveMs)
+  const nubDeparting = useDeparture(nubVisual, HANDOFF.leaveMs)
+  if (step === null) return null
+
+  const flourish =
+    event.state === 'listening'
+      ? { kind: 'start' as const, key: 1 }
+      : event.state === 'processing'
+        ? { kind: 'stop' as const, key: 2 }
+        : null
+
+  if (style === 'corner') {
+    return (
+      <div
+        aria-hidden="true"
+        className="bar-warmup nub-stage absolute inset-0"
+        data-corner={corner}
+        style={{ opacity: WARMUP.opacity }}
+      >
+        <div className="absolute inset-x-0 top-0" style={{ bottom: NUB.overhang }}>
+          <Nub
+            visual={nubVisual}
+            departing={nubDeparting}
+            corner={corner}
+            levelRef={levelRef}
+            reducedMotion={reducedMotion}
+            orbRef={pillRef}
+            clusterUp={false}
+            flourish={flourish}
+            rehearsal
+          />
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      aria-hidden="true"
+      className="bar-warmup absolute inset-0 flex flex-col items-center justify-end"
+      style={{ opacity: WARMUP.opacity }}
+    >
+      <div className="relative flex items-end justify-center" style={{ height: CLUSTER.chipSize }}>
+        <Capsule
+          visual={visual}
+          departing={departing}
+          state={event.state}
+          haloState={haloStateFor(event)}
+          flourish={flourish}
+          levelRef={levelRef}
+          reducedMotion={reducedMotion}
+          pillRef={pillRef}
+          faded={false}
+          rehearsal
+        />
+      </div>
+    </div>
   )
 }
 
@@ -966,49 +1220,82 @@ const CLUSTER_ICON: Record<ClusterAction, React.ReactNode> = {
 /** What is drawn inside the capsule for the current state. */
 function BarInterior({
   visual,
+  departing,
   levelRef,
   reducedMotion,
 }: {
   visual: BarVisual
+  /** The previous interior, folding away as the capsule shrinks to rest. */
+  departing: BarVisual | null
   levelRef: React.RefObject<number>
   reducedMotion: boolean
 }): React.JSX.Element | null {
   // The resting sliver is an empty outlined capsule, as in the reference —
   // the ring itself is the whole idle statement. The dots it used to hold
-  // made it read as a tiny broken waveform.
-  if (visual.shape === 'dots') return null
-  if (visual.shape === 'message') {
-    return (
-      <span className="flex min-w-0 items-center gap-1.5 px-3">
-        <svg
-          viewBox="0 0 24 24"
-          aria-hidden="true"
-          className="size-[11px] shrink-0"
-          fill="none"
-          stroke="rgba(255,178,160,0.95)"
-          strokeWidth="2.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <path d="M12 8v5M12 16.5h.01" />
-          <circle cx="12" cy="12" r="9" />
-        </svg>
-        <span className="truncate text-[11px] font-medium leading-none">{visual.label}</span>
-      </span>
-    )
+  // made it read as a tiny broken waveform. What was there a moment ago gets
+  // its beat to leave.
+  if (visual.shape === 'dots') {
+    if (departing?.shape === 'check') return <CheckPulse reducedMotion={reducedMotion} leaving />
+    if (departing?.shape === 'message') return <Label visual={departing} leaving />
+    return null
   }
-  if (visual.shape === 'check') {
-    return <CheckPulse reducedMotion={reducedMotion} />
-  }
+  if (visual.shape === 'message') return <Label visual={visual} />
   if (reducedMotion) {
+    if (visual.shape === 'check') return <CheckPulse reducedMotion />
     return <StaticLevel shape={visual.shape} levelRef={levelRef} />
   }
   return (
-    <BarCanvas
-      shape={visual.shape}
-      levelRef={levelRef}
-      epoch={visual.shape === 'waveform' ? 1 : 0}
-    />
+    <>
+      {/* The canvas keeps this slot across wave → hairline → ✓, so the
+          hand-offs inside it are drawn by one instance with one clock. For
+          the ✓ it steps out of the flow to lie under the glyph: the hairline
+          draws itself into the point the ✓ grows from. */}
+      <span
+        className={
+          visual.shape === 'check'
+            ? 'pointer-events-none absolute inset-0 flex items-center justify-center'
+            : 'contents'
+        }
+      >
+        <BarCanvas
+          shape={visual.shape}
+          levelRef={levelRef}
+          epoch={visual.shape === 'waveform' ? 1 : 0}
+        />
+      </span>
+      {visual.shape === 'check' ? <CheckPulse reducedMotion={reducedMotion} /> : null}
+    </>
+  )
+}
+
+/** The error message, with its warning glyph. Fades up behind the morph (bar.css). */
+function Label({
+  visual,
+  leaving = false,
+}: {
+  visual: BarVisual
+  leaving?: boolean
+}): React.JSX.Element {
+  return (
+    <span
+      className="bar-label flex min-w-0 items-center gap-1.5 px-3"
+      data-leaving={leaving ? 'true' : undefined}
+    >
+      <svg
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+        className="size-[11px] shrink-0"
+        fill="none"
+        stroke="rgba(255,178,160,0.95)"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <path d="M12 8v5M12 16.5h.01" />
+        <circle cx="12" cy="12" r="9" />
+      </svg>
+      <span className="truncate text-[11px] font-medium leading-none">{visual.label}</span>
+    </span>
   )
 }
 

@@ -189,9 +189,14 @@ export const BAR_GLOW = {
   error: '0 0 24px rgba(248,113,113,0.28)',
 } as const
 
-/** The start / stop ring's stroke and glow — the listening indigo. */
+/**
+ * The start / stop ring's stroke and glow — the listening indigo. The inset
+ * layer is what makes it read as the rim lit from within rather than as a
+ * line drawn around the capsule.
+ */
 export const BAR_FLOURISH_BORDER = 'rgba(129,140,248,0.7)'
-export const BAR_FLOURISH_GLOW = '0 0 14px rgba(129,140,248,0.32)'
+export const BAR_FLOURISH_GLOW =
+  '0 0 14px rgba(129,140,248,0.32), inset 0 0 5px rgba(129,140,248,0.35)'
 
 /**
  * The ambient halo *behind* the capsule — a blurred radial wash on the desktop
@@ -640,6 +645,82 @@ export function flourishFor(
   if (next === 'listening') return 'start'
   if (previous === 'listening') return 'stop'
   return null
+}
+
+// ---------------------------------------------------------------------------
+// Hand-offs: one drawing becoming the next
+// ---------------------------------------------------------------------------
+
+/**
+ * How long each interior hand-off takes (PLAN §2.1 "the light is continuous").
+ *
+ * Every state change used to swap the interior in a single frame: the wave was
+ * replaced by the hairline the instant the key came up, the hairline by the ✓,
+ * the ✓ by nothing — while the capsule around them morphed over 180 ms. The
+ * glass moved and its contents teleported. These are the durations over which
+ * one drawing now *becomes* the next. All are near the capsule's own morph or
+ * shorter, so the interior never lags the glass it sits in.
+ */
+export const HANDOFF = {
+  /** The wave settling flat into the processing hairline after the key comes up. */
+  collapseMs: 240,
+  /** The hairline drawing itself into the centre as the ✓ grows out of that point. */
+  checkInMs: 160,
+  /** The ✓, or an error's label, folding away as the capsule shrinks to rest. */
+  leaveMs: 140,
+  /**
+   * How long a departing light — the halo, the rim — takes to fade. Must land
+   * inside the ~250 ms main leaves before hiding the window (EXIT_MS in
+   * Bar.tsx), or the show-while-dictating exit cuts it off.
+   */
+  fadeMs: 220,
+} as const
+
+// ---------------------------------------------------------------------------
+// The start-up rehearsal
+// ---------------------------------------------------------------------------
+
+/**
+ * The pill's invisible rehearsal at start-up (PLAN §2.1 "warm start").
+ *
+ * Measured, not supposed: the first dictation after an install, an Electron
+ * upgrade or a macOS update dropped 150–600 ms of frames several times over —
+ * the capsule *jumped* from sliver to listening — because every drawing it
+ * makes needs a GPU pipeline compiled on first use, and the compile lands on
+ * the GPU process's main thread mid-morph. Compiled pipelines are cached on
+ * disk, so it is strictly a first-impression problem: exactly the dictation a
+ * new user judges the app by.
+ *
+ * So as soon as the Bar mounts it plays every shape once, over the resting
+ * pill, at an opacity nobody can see. Verified over CDP: a never-rasterised
+ * variant stalled three times without the rehearsal and not once after it.
+ */
+export const WARMUP = {
+  /** After mount, so the resting pill's own first paint is never delayed. */
+  delayMs: 400,
+  /**
+   * Faint enough to be invisible over any wallpaper, and not zero: the
+   * compositor skips a fully transparent layer entirely, so nothing would be
+   * rasterised and nothing compiled.
+   */
+  opacity: 0.02,
+  /** Long enough for each drawing to be rasterised a few times; no longer. */
+  stepMs: 180,
+} as const
+
+/** The states the rehearsal plays, in order, with how long each is held. */
+export function warmupSequence(): ReadonlyArray<{ event: DictationEvent; ms: number }> {
+  const ms = WARMUP.stepMs
+  return [
+    // Hands-free, so the status dot is rehearsed along with the wave.
+    { event: { state: 'listening', handsFree: true, level: 0.6, command: false }, ms },
+    { event: { state: 'processing', stage: 'transcribing', command: false }, ms },
+    { event: { state: 'inserted', charCount: 1, method: 'paste' }, ms },
+    { event: { state: 'error', code: 'no-speech', message: 'rehearsal' }, ms },
+    // Back to rest, so the departures — the ✓ folding away, the halo fading —
+    // are rehearsed too.
+    { event: { state: 'idle' }, ms },
+  ]
 }
 
 /**

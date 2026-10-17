@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 
-import { barHeights, LevelEnvelope, shimmerPosition, WaveformHistory } from './level'
-import { NUB, type BarShape } from './visual'
+import { barHeights, LevelEnvelope, settle, shimmerPosition, WaveformHistory } from './level'
+import { HANDOFF, NUB, type BarShape } from './visual'
 
 /**
  * The corner orb's interior, drawn on a canvas at 60 fps.
@@ -15,6 +15,10 @@ import { NUB, type BarShape } from './visual'
  *    and newest at the top, so a syllable reads as a ripple travelling *around*
  *    the corner rather than across it;
  *  - the processing shimmer becomes a highlight sweeping along a thin arc.
+ *
+ * And, as in the pill, one becomes the next rather than replacing it (HANDOFF
+ * in visual.ts): the rays sink into the arc when the key comes up, and the
+ * arc fades as the ✓ grows.
  *
  * The canvas is a fixed {@link NUB.canvas} square while the *orb* animates its
  * radius around it under `overflow: hidden` — the same trick the pill uses, and
@@ -31,6 +35,12 @@ const SIZE = NUB.canvas
 const SPAN_START = (NUB.spanStartDegrees * Math.PI) / 180
 const SPAN_END = (NUB.spanEndDegrees * Math.PI) / 180
 
+/** One drawing becoming the next — see HANDOFF. `start` is set on the first frame. */
+interface Handoff {
+  kind: 'collapse' | 'checkIn'
+  start: number
+}
+
 export interface NubCanvasProps {
   shape: BarShape
   /** Live 0..1 amplitude; read every frame, never rendered through React. */
@@ -44,14 +54,26 @@ export function NubCanvas({ shape, levelRef, epoch }: NubCanvasProps): React.JSX
   const envelopeRef = useRef(new LevelEnvelope())
   const historyRef = useRef(new WaveformHistory(NUB.rays))
   const shapeRef = useRef<BarShape>(shape)
+  const handoffRef = useRef<Handoff | null>(null)
   const startRef = useRef(0)
 
   useEffect(() => {
+    const previous = shapeRef.current
     shapeRef.current = shape
+    if (previous === 'waveform' && shape === 'shimmer') {
+      handoffRef.current = { kind: 'collapse', start: 0 }
+    } else if (previous === 'shimmer' && shape === 'check') {
+      handoffRef.current = { kind: 'checkIn', start: 0 }
+    } else {
+      handoffRef.current = null
+    }
     startRef.current = 0
-    if (shape === 'waveform') return
-    historyRef.current.reset()
-    envelopeRef.current.reset(0)
+    // The fan keeps its last rays through the collapse — they sink, they are
+    // not cut — and starts from silence otherwise.
+    if (shape !== 'waveform' && handoffRef.current?.kind !== 'collapse') {
+      historyRef.current.reset()
+      envelopeRef.current.reset(0)
+    }
   }, [shape, epoch])
 
   useEffect(() => {
@@ -69,12 +91,21 @@ export function NubCanvas({ shape, levelRef, epoch }: NubCanvasProps): React.JSX
     let previous = 0
 
     const draw = (timestamp: number): void => {
+      const current = shapeRef.current
+      const handoff = handoffRef.current
+
       // Idle dots are static: paint them once and stop scheduling. A loop
       // repainting an unchanging frame is pure battery drain, and the
       // shape-change effect above re-arms this loop when animation resumes.
-      if (shapeRef.current === 'dots') {
+      if (current === 'dots') {
         context.clearRect(0, 0, SIZE, SIZE)
         paintDots(context)
+        previous = 0
+        return
+      }
+      // The ✓ is DOM; once the arc has faded under it there is nothing here.
+      if (current === 'check' && !handoff) {
+        context.clearRect(0, 0, SIZE, SIZE)
         previous = 0
         return
       }
@@ -85,19 +116,41 @@ export function NubCanvas({ shape, levelRef, epoch }: NubCanvasProps): React.JSX
       previous = timestamp
       const elapsed = timestamp - startRef.current
 
+      let progress = 1
+      if (handoff) {
+        if (handoff.start === 0) handoff.start = timestamp
+        progress = settle(
+          timestamp - handoff.start,
+          handoff.kind === 'collapse' ? HANDOFF.collapseMs : HANDOFF.checkInMs,
+        )
+        if (progress >= 1) handoffRef.current = null
+      }
+
       const envelope = envelopeRef.current
       envelope.push(levelRef.current ?? 0)
       const level = envelope.advance(dt)
 
       context.clearRect(0, 0, SIZE, SIZE)
-      switch (shapeRef.current) {
+      switch (current) {
         case 'waveform': {
           historyRef.current.advance(dt, level)
-          paintFan(context, historyRef.current.values())
+          paintFan(context, historyRef.current.values(), 1)
           break
         }
         case 'shimmer':
-          paintSweep(context, elapsed)
+          if (handoff?.kind === 'collapse') {
+            // The rays sink into the arc, which brightens beneath them.
+            paintFan(context, historyRef.current.values(), 1 - progress)
+            paintSweep(context, 0, { alpha: progress, sweep: false })
+          } else {
+            paintSweep(context, Math.max(0, elapsed - HANDOFF.collapseMs), {
+              alpha: 1,
+              sweep: true,
+            })
+          }
+          break
+        case 'check':
+          paintSweep(context, 0, { alpha: 1 - progress, sweep: false })
           break
         default:
           break
@@ -168,11 +221,19 @@ function paintArc(
   context.globalAlpha = 1
 }
 
-/** Listening: rays fanning out from the corner, newest at the top. */
-function paintFan(context: CanvasRenderingContext2D, levels: readonly number[]): void {
+/**
+ * Listening: rays fanning out from the corner, newest at the top. `reach` is
+ * how far out they stand, 0..1 — the collapse into the arc lowers it.
+ */
+function paintFan(
+  context: CanvasRenderingContext2D,
+  levels: readonly number[],
+  reach: number,
+): void {
+  if (reach <= 0) return
   // The baseline the rays stand on, so the fan is seated rather than floating.
   context.strokeStyle = 'rgba(255,255,255,0.9)'
-  paintArc(context, NUB.fanRadius, 1, (t) => 0.16 * edgeFade(t))
+  paintArc(context, NUB.fanRadius, 1, (t) => 0.16 * reach * edgeFade(t))
 
   const heights = barHeights(levels, { min: NUB.rayMinLength, max: NUB.rayMaxLength })
   // A cool cast at the tips fading to white at the base gives the rays the same
@@ -195,10 +256,10 @@ function paintFan(context: CanvasRenderingContext2D, levels: readonly number[]):
   for (let index = 0; index < heights.length; index += 1) {
     const t = index / last
     const angle = SPAN_START + (SPAN_END - SPAN_START) * t
-    const length = heights[index] ?? NUB.rayMinLength
+    const length = (heights[index] ?? NUB.rayMinLength) * reach
     // Older rays fade as they rotate away; the leading edge stays brightest,
     // which is what makes the fan read as *travelling* rather than wobbling.
-    context.globalAlpha = 0.38 + 0.6 * t
+    context.globalAlpha = (0.38 + 0.6 * t) * reach
     context.beginPath()
     const [x0, y0] = polar(NUB.fanRadius, angle)
     const [x1, y1] = polar(NUB.fanRadius + length, angle)
@@ -209,16 +270,25 @@ function paintFan(context: CanvasRenderingContext2D, levels: readonly number[]):
   context.globalAlpha = 1
 }
 
-/** Processing: the rays have collapsed into one arc, with a highlight running
- * along it (the pill's shimmer, bent round the corner). */
-function paintSweep(context: CanvasRenderingContext2D, elapsedMs: number): void {
+/**
+ * Processing: the rays have sunk into one arc, with a highlight running along
+ * it (the pill's shimmer, bent round the corner). `alpha` scales the whole
+ * drawing, for the hand-offs either side of it.
+ */
+function paintSweep(
+  context: CanvasRenderingContext2D,
+  elapsedMs: number,
+  options: { alpha: number; sweep: boolean },
+): void {
+  if (options.alpha <= 0) return
   const centre = shimmerPosition(elapsedMs)
   const reach = 0.28
   context.strokeStyle = 'rgba(255,255,255,1)'
   paintArc(context, NUB.arcRadius, 2, (t) => {
     const distance = Math.abs(t - centre)
-    const highlight = distance < reach ? 0.95 * Math.pow(1 - distance / reach, 2) : 0
-    return (0.2 + highlight) * edgeFade(t)
+    const highlight =
+      options.sweep && distance < reach ? 0.95 * Math.pow(1 - distance / reach, 2) : 0
+    return (0.2 + highlight) * edgeFade(t) * options.alpha
   })
 }
 

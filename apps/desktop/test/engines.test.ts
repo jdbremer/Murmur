@@ -13,18 +13,14 @@ import {
   reserveLoopbackPort,
   sidecarSearchPaths,
 } from '../src/main/engines/sidecar'
+import { endpointWarnings, toChatMessages } from '../src/main/engines/polish/client'
+import { averageLogProb, transcriptFromResponse } from '../src/main/engines/stt/transcript'
 import {
-  classifyEndpoint,
-  endpointWarnings,
-  toChatMessages,
-} from '../src/main/engines/polish/client'
-import {
-  averageLogProb,
   buildInitialPrompt,
   inferenceForm,
   pickModelFile,
-  transcriptFromResponse,
 } from '../src/main/engines/stt/whisper-cpp'
+import { classifyEndpoint } from '../src/main/net/fetch'
 import { encodeWav, WAV_HEADER_BYTES } from '../src/main/engines/stt/wav'
 import { redact, scrubSecrets } from '../src/main/logging'
 

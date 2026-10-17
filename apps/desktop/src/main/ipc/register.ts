@@ -118,6 +118,11 @@ export interface IpcContext {
   ask: AskService
   isDev: boolean
   quit: () => void
+  /**
+   * The Bar renderer has finished its start-up rehearsal — main decides
+   * whether the window it lent for it stays up (see `WindowManager.beginBarWarmup`).
+   */
+  barWarmedUp: () => void
 }
 
 const log = createLogger('ipc')
@@ -680,6 +685,9 @@ export function registerIpcHandlers(context: IpcContext): MainIpc {
   // -- bar: click-through everywhere except the pill (PLAN §2.1) -------------
   ipc.receive('bar.pointerRegion', ({ interactive }) => {
     setBarInteractive(windows.bar(), interactive)
+  })
+  ipc.receive('bar.warmedUp', () => {
+    context.barWarmedUp()
   })
 
   // -- debug: unpackaged builds only ---------------------------------------

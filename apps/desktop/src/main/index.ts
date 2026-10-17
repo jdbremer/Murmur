@@ -467,6 +467,7 @@ async function bootstrap(): Promise<void> {
     ask,
     isDev,
     quit,
+    barWarmedUp,
   })
 
   // -- tray ----------------------------------------------------------------
@@ -675,6 +676,15 @@ async function bootstrap(): Promise<void> {
     if (progress.status === 'complete') void engines.apply(settings.get())
   })
 
+  /**
+   * The Bar's rehearsal is over (or timed out): drop the transparent window it
+   * borrowed, then let the visibility rule decide whether it comes back.
+   */
+  function barWarmedUp(): void {
+    windows.endBarWarmup()
+    applyBarVisibility(settings.get(), machine.getState())
+  }
+
   /** PLAN §2.1: show while dictating (default) · always · hidden. */
   let barHideTimer: NodeJS.Timeout | null = null
   function applyBarVisibility(current: Settings, event: DictationEvent): void {
@@ -754,7 +764,8 @@ async function bootstrap(): Promise<void> {
       previous.polishModelId !== next.polishModelId ||
       previous.polishingLevel !== next.polishingLevel ||
       previous.language !== next.language ||
-      JSON.stringify(previous.externalEndpoint) !== JSON.stringify(next.externalEndpoint)
+      JSON.stringify(previous.externalEndpoint) !== JSON.stringify(next.externalEndpoint) ||
+      JSON.stringify(previous.sttEndpoint) !== JSON.stringify(next.sttEndpoint)
     ) {
       void engines.apply(next)
     }
@@ -829,6 +840,12 @@ async function bootstrap(): Promise<void> {
   // -- start ---------------------------------------------------------------
 
   applyBarVisibility(settings.get(), machine.getState())
+  // The pill's start-up rehearsal (WindowManager.beginBarWarmup): a hidden
+  // window cannot rasterise, so the rehearsal borrows a fully transparent one.
+  // Not for Hidden — that mode means the pill is never composited at all.
+  if (settings.get().barVisibility !== 'hidden') {
+    windows.beginBarWarmup(barWarmedUp)
+  }
   applyLaunchAtLogin(settings.get())
   hotkeys.start(settings.get().hotkey)
   // Clear any stuck Space latch from a previous crash / bad chord session.

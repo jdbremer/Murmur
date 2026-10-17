@@ -14,10 +14,13 @@ import {
   describeNub,
   errorWidth,
   flourishFor,
+  HANDOFF,
   holdMsFor,
   HOVER_ZONE,
   isBarVisible,
   NUB,
+  WARMUP,
+  warmupSequence,
 } from '../src/renderer/bar/visual'
 
 /**
@@ -481,6 +484,55 @@ describe('describeNub', () => {
   it('carries the meeting-recording light, exactly as the pill does', () => {
     expect(describeNub(listening, false, true).recording).toBe(true)
     expect(describeNub(listening).recording).toBe(false)
+  })
+})
+
+describe('the hand-offs', () => {
+  it('never lag the capsule: each is about one morph long, or shorter', () => {
+    // The interior becoming its next drawing must not outlast the glass
+    // around it changing shape, or the two read as separate events.
+    expect(HANDOFF.collapseMs).toBeLessThanOrEqual(BAR.morphMs * 1.5)
+    expect(HANDOFF.checkInMs).toBeLessThanOrEqual(BAR.morphMs)
+    expect(HANDOFF.leaveMs).toBeLessThanOrEqual(BAR.morphMs)
+  })
+
+  it('lets a departing light finish fading before main hides the window', () => {
+    // Show-while-dictating retires the window ~250 ms after the last event
+    // (applyBarVisibility in main); a fade still running then is cut off.
+    expect(HANDOFF.fadeMs).toBeLessThanOrEqual(250)
+  })
+
+  it('fits the hairline → ✓ hand-off and the pulse inside the inserted hold', () => {
+    // The ✓ pulse is 340 ms of rAF in BarCanvas.tsx.
+    expect(HANDOFF.checkInMs + 340).toBeLessThan(BAR.insertedHoldMs)
+  })
+})
+
+describe('the start-up rehearsal', () => {
+  it('plays every drawing the pill can make, and ends at rest', () => {
+    const shapes = warmupSequence().map(({ event }) => describeBar(event).shape)
+    expect(new Set(shapes)).toEqual(new Set(['waveform', 'shimmer', 'check', 'message', 'dots']))
+    expect(shapes.at(-1)).toBe('dots')
+  })
+
+  it('rehearses the lights too: a state for every halo colour', () => {
+    const states = new Set(warmupSequence().map(({ event }) => event.state))
+    expect(states.has('listening')).toBe(true)
+    expect(states.has('inserted')).toBe(true)
+    expect(states.has('error')).toBe(true)
+  })
+
+  it('is over within a moment of launch, and invisible while it runs', () => {
+    const total = warmupSequence().reduce((sum, step) => sum + step.ms, 0)
+    expect(WARMUP.delayMs + total).toBeLessThanOrEqual(1_400)
+    // Not zero — the compositor skips a fully transparent layer and nothing
+    // would be rasterised — and not enough to show on any wallpaper.
+    expect(WARMUP.opacity).toBeGreaterThan(0)
+    expect(WARMUP.opacity).toBeLessThanOrEqual(0.03)
+  })
+
+  it('holds each drawing for a few frames, so it is actually rasterised', () => {
+    for (const step of warmupSequence()) expect(step.ms).toBeGreaterThanOrEqual(100)
   })
 })
 

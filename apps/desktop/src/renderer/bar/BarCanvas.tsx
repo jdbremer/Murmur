@@ -1,24 +1,31 @@
 import { useEffect, useRef } from 'react'
 
-import { checkPulseScale, LevelEnvelope, shimmerPosition, waveOffsets } from './level'
-import { BAR, type BarShape } from './visual'
+import { checkPulseScale, LevelEnvelope, settle, shimmerPosition, waveOffsets } from './level'
+import { BAR, HANDOFF, type BarShape } from './visual'
 
 /**
  * The pill's interior, drawn on a canvas at 60 fps (PLAN §2.1).
  *
  * One canvas covers three of the five shapes — the idle dots, the listening
- * waveform and the processing shimmer — because they are the same object in
+ * wave and the processing shimmer — because they are the same object in
  * different states and drawing them in one place is what lets them morph into
- * each other instead of swapping.
+ * each other instead of swapping. Since the hand-offs (HANDOFF in visual.ts)
+ * it also stays mounted into the ✓, for long enough to draw the hairline
+ * into the point the ✓ grows out of.
  *
  * Deliberate design choices worth knowing:
  *
- *  - The canvas is a fixed 120 × 22 CSS px, centred, while the *pill* animates
+ *  - The canvas is a fixed 120 × 12 CSS px, centred, while the *pill* animates
  *    its width around it under `overflow: hidden`. That is what makes the
  *    waveform look like it grows out of the capsule, and it means no
- *    `ResizeObserver` fires 60 times a second during a 150 ms morph.
+ *    `ResizeObserver` fires 60 times a second during a 180 ms morph.
  *  - The level arrives through a ref, not through props: a 30 Hz prop update
  *    would re-render React for something only the canvas can see.
+ *  - Nothing here switches. The wave *settles* into the hairline over
+ *    `HANDOFF.collapseMs`, keeping its phase, while the hairline condenses
+ *    underneath it; the hairline draws itself into the centre as the ✓ grows
+ *    out of that point. Both are drawn by this one instance, which is why
+ *    BarInterior keeps it in the same slot across those shapes.
  *  - The idle dots are static — painted once, no scheduled frames. An idle
  *    pill must be perfectly still (and cost nothing while it is).
  *  - Under Reduce Motion nothing animates. The component is not even mounted
@@ -32,11 +39,33 @@ export const CANVAS_HEIGHT = BAR.activeHeight
 const IDLE_DOTS = 5
 const IDLE_DOT_GAP = 7
 
+/**
+ * The processing hairline's span. Narrower than the capsule (84) with room to
+ * spare, so its faded ends stay inside the glass and the sweep condenses out
+ * of it rather than starting and stopping at a hard clipped edge.
+ */
+const SHIMMER_WIDTH = 52
+const SHIMMER_HEIGHT = 2
+
+/**
+ * The wave's own light: the path is stroked twice, first wide and faint, then
+ * crisp. A single hairline in a dark capsule reads as drawn on; with a soft
+ * halo of its own it reads as lit, and the cost is one extra stroke.
+ */
+const WAVE_GLOW_ALPHA = 0.16
+const WAVE_GLOW_SPREAD = 3
+
+/** One drawing becoming the next — see HANDOFF. `start` is set on the first frame. */
+interface Handoff {
+  kind: 'collapse' | 'checkIn'
+  start: number
+}
+
 export interface BarCanvasProps {
   shape: BarShape
   /** Live 0..1 amplitude; read every frame, never rendered through React. */
   levelRef: React.RefObject<number>
-  /** Restarts the ✓ pulse and the shimmer phase when the state changes. */
+  /** Restarts the wave's phase when the state changes. */
   epoch: number
 }
 
@@ -44,13 +73,31 @@ export function BarCanvas({ shape, levelRef, epoch }: BarCanvasProps): React.JSX
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const envelopeRef = useRef(new LevelEnvelope())
   const shapeRef = useRef<BarShape>(shape)
-  const startRef = useRef(0)
+  const handoffRef = useRef<Handoff | null>(null)
+  /** The wave's clock — kept running through the collapse so its phase holds. */
+  const waveStartRef = useRef(0)
+  /** The shimmer's clock, from the moment the shape arrives. */
+  const shimmerStartRef = useRef(0)
 
   useEffect(() => {
+    const previous = shapeRef.current
     shapeRef.current = shape
-    startRef.current = 0
-    if (shape === 'waveform') return
-    envelopeRef.current.reset(0)
+    // The hand-offs: the wave settling into the hairline, the hairline drawing
+    // into the ✓. Every other change is a fresh start.
+    if (previous === 'waveform' && shape === 'shimmer') {
+      handoffRef.current = { kind: 'collapse', start: 0 }
+    } else if (previous === 'shimmer' && shape === 'check') {
+      handoffRef.current = { kind: 'checkIn', start: 0 }
+    } else {
+      handoffRef.current = null
+    }
+    if (shape === 'waveform') waveStartRef.current = 0
+    shimmerStartRef.current = 0
+    // The wave keeps its level through the collapse — it is settling, not
+    // being cut off — and starts from silence otherwise.
+    if (shape !== 'waveform' && handoffRef.current?.kind !== 'collapse') {
+      envelopeRef.current.reset(0)
+    }
   }, [shape, epoch])
 
   useEffect(() => {
@@ -68,33 +115,87 @@ export function BarCanvas({ shape, levelRef, epoch }: BarCanvasProps): React.JSX
     let previous = 0
 
     const draw = (timestamp: number): void => {
+      const current = shapeRef.current
+      const handoff = handoffRef.current
+
       // Idle dots are static: paint them once and stop scheduling. A loop
       // repainting an unchanging frame is pure battery drain, and the
       // shape-change effect above re-arms this loop when animation resumes.
-      if (shapeRef.current === 'dots') {
+      if (current === 'dots') {
         context.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT)
         paintDots(context)
         previous = 0
         return
       }
+      // The ✓ itself is DOM. Once the hairline has drawn itself into it there
+      // is nothing left here to animate, so this loop goes quiet too.
+      if (current === 'check' && !handoff) {
+        context.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT)
+        previous = 0
+        return
+      }
 
       frame = requestAnimationFrame(draw)
-      if (startRef.current === 0) startRef.current = timestamp
       const dt = previous === 0 ? 16 : Math.min(100, timestamp - previous)
       previous = timestamp
-      const elapsed = timestamp - startRef.current
+      if (waveStartRef.current === 0) waveStartRef.current = timestamp
+      if (shimmerStartRef.current === 0) shimmerStartRef.current = timestamp
+      const waveElapsed = timestamp - waveStartRef.current
+      const shimmerElapsed = timestamp - shimmerStartRef.current
+
+      let progress = 1
+      if (handoff) {
+        if (handoff.start === 0) handoff.start = timestamp
+        progress = settle(
+          timestamp - handoff.start,
+          handoff.kind === 'collapse' ? HANDOFF.collapseMs : HANDOFF.checkInMs,
+        )
+        if (progress >= 1) handoffRef.current = null
+      }
 
       const envelope = envelopeRef.current
       envelope.push(levelRef.current ?? 0)
       const level = envelope.advance(dt)
 
       context.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT)
-      switch (shapeRef.current) {
+      switch (current) {
         case 'waveform':
-          paintWaveform(context, level, elapsed)
+          // Lights up over the capsule's own morph, so the line emerges as
+          // the glass opens rather than being clipped by its growing ends.
+          paintWaveform(context, level, waveElapsed, {
+            alpha: Math.min(1, waveElapsed / BAR.morphMs),
+            amplitude: BAR.waveAmplitude,
+          })
           break
         case 'shimmer':
-          paintShimmer(context, elapsed)
+          if (handoff?.kind === 'collapse') {
+            // The wave settles flat, keeping its phase, and dims as it does,
+            // while the hairline condenses underneath it. Both at once: a
+            // bright line that only flattened would still drop to the dim
+            // hairline in one frame when the hand-off ended.
+            paintWaveform(context, level, waveElapsed, {
+              alpha: 1 - progress,
+              amplitude: BAR.waveAmplitude * (1 - progress),
+            })
+            paintShimmer(context, 0, { alpha: progress, width: SHIMMER_WIDTH, sweep: false })
+          } else {
+            // The sweep begins once the line has settled: a highlight running
+            // along a line that is still bending reads as two things at once.
+            paintShimmer(context, Math.max(0, shimmerElapsed - HANDOFF.collapseMs), {
+              alpha: 1,
+              width: SHIMMER_WIDTH,
+              sweep: true,
+            })
+          }
+          break
+        case 'check':
+          // The hairline draws itself into the centre; the ✓ grows out of
+          // that point (CheckPulse starts at 0.6 scale for exactly this).
+          paintShimmer(context, 0, {
+            alpha: 1 - progress,
+            width: SHIMMER_WIDTH * (1 - progress),
+            sweep: false,
+          })
           break
         default:
           break
@@ -114,8 +215,14 @@ export function BarCanvas({ shape, levelRef, epoch }: BarCanvasProps): React.JSX
   )
 }
 
-function paintWaveform(context: CanvasRenderingContext2D, level: number, elapsedMs: number): void {
-  const offsets = waveOffsets(level, elapsedMs)
+function paintWaveform(
+  context: CanvasRenderingContext2D,
+  level: number,
+  elapsedMs: number,
+  options: { alpha: number; amplitude: number },
+): void {
+  if (options.alpha <= 0) return
+  const offsets = waveOffsets(level, elapsedMs, BAR.waveSamples, { amplitude: options.amplitude })
   const left = (CANVAS_WIDTH - BAR.waveWidth) / 2
   const middle = CANVAS_HEIGHT / 2
   const step = BAR.waveWidth / (offsets.length - 1)
@@ -130,7 +237,6 @@ function paintWaveform(context: CanvasRenderingContext2D, level: number, elapsed
   gradient.addColorStop(1, 'rgba(255,255,255,0)')
 
   context.strokeStyle = gradient
-  context.lineWidth = BAR.waveLineWidth
   context.lineCap = 'round'
   context.lineJoin = 'round'
 
@@ -141,38 +247,57 @@ function paintWaveform(context: CanvasRenderingContext2D, level: number, elapsed
     if (index === 0) context.moveTo(x, y)
     else context.lineTo(x, y)
   }
+  // The soft light under the line, then the line.
+  context.globalAlpha = options.alpha * WAVE_GLOW_ALPHA
+  context.lineWidth = BAR.waveLineWidth + WAVE_GLOW_SPREAD
   context.stroke()
+  context.globalAlpha = options.alpha
+  context.lineWidth = BAR.waveLineWidth
+  context.stroke()
+  context.globalAlpha = 1
 }
 
 /**
- * Processing: the bars have collapsed into a single hairline, and a highlight
+ * Processing: the wave has settled into a single hairline, and a highlight
  * sweeps along it left → right (PLAN §2.1). The baseline fades out at its ends
- * so it appears to condense out of the capsule rather than being clipped by it.
+ * so it appears to condense out of the capsule rather than being clipped by
+ * it. The highlight is two passes — a wide soft glow and a bright core — so
+ * it reads as light travelling through glass rather than a scanner line.
  */
-function paintShimmer(context: CanvasRenderingContext2D, elapsedMs: number): void {
-  const height = 2
-  // Narrower than the capsule (84) with room to spare, so the hairline's faded
-  // ends stay inside the glass and the sweep condenses out of it rather than
-  // starting and stopping at a hard clipped edge.
-  const width = 52
+function paintShimmer(
+  context: CanvasRenderingContext2D,
+  elapsedMs: number,
+  options: { alpha: number; width: number; sweep: boolean },
+): void {
+  if (options.alpha <= 0 || options.width <= 0) return
+  const width = options.width
   const left = (CANVAS_WIDTH - width) / 2
-  const top = (CANVAS_HEIGHT - height) / 2
+  const top = (CANVAS_HEIGHT - SHIMMER_HEIGHT) / 2
+  context.globalAlpha = options.alpha
 
   const base = context.createLinearGradient(left, 0, left + width, 0)
   base.addColorStop(0, 'rgba(255,255,255,0)')
-  base.addColorStop(0.12, 'rgba(255,255,255,0.20)')
-  base.addColorStop(0.88, 'rgba(255,255,255,0.20)')
+  base.addColorStop(0.12, 'rgba(255,255,255,0.26)')
+  base.addColorStop(0.88, 'rgba(255,255,255,0.26)')
   base.addColorStop(1, 'rgba(255,255,255,0)')
   context.fillStyle = base
-  roundedBar(context, left, top, width, height)
+  roundedBar(context, left, top, width, SHIMMER_HEIGHT)
 
-  const centre = left + shimmerPosition(elapsedMs) * width
-  const highlight = context.createLinearGradient(centre - 16, 0, centre + 16, 0)
-  highlight.addColorStop(0, 'rgba(255,255,255,0)')
-  highlight.addColorStop(0.5, 'rgba(255,255,255,0.95)')
-  highlight.addColorStop(1, 'rgba(255,255,255,0)')
-  context.fillStyle = highlight
-  roundedBar(context, left, top, width, height)
+  if (options.sweep) {
+    const centre = left + shimmerPosition(elapsedMs) * width
+    for (const [reach, peak] of [
+      [26, 0.35],
+      [14, 0.95],
+    ] as const) {
+      const highlight = context.createLinearGradient(centre - reach, 0, centre + reach, 0)
+      highlight.addColorStop(0, 'rgba(255,255,255,0)')
+      highlight.addColorStop(0.5, `rgba(255,255,255,${peak})`)
+      highlight.addColorStop(1, 'rgba(255,255,255,0)')
+      context.fillStyle = highlight
+      roundedBar(context, left, top, width, SHIMMER_HEIGHT)
+    }
+  }
+  context.globalAlpha = 1
 }
 
 function paintDots(context: CanvasRenderingContext2D): void {
@@ -204,13 +329,23 @@ function roundedBar(
  * The ✓ pulse (PLAN §2.1 "Inserted"). Small enough to be an SVG with an
  * animated transform rather than another canvas. Tinted the same green as the
  * capsule's success glow, with a soft halo of its own.
+ *
+ * `leaving` is the ✓ folding away when its hold ends — the capsule is
+ * shrinking to rest around it and the glyph goes with it (bar.css) instead of
+ * vanishing on the frame the state changes.
  */
-export function CheckPulse({ reducedMotion }: { reducedMotion: boolean }): React.JSX.Element {
+export function CheckPulse({
+  reducedMotion,
+  leaving = false,
+}: {
+  reducedMotion: boolean
+  leaving?: boolean
+}): React.JSX.Element {
   const ref = useRef<SVGSVGElement | null>(null)
 
   useEffect(() => {
     const element = ref.current
-    if (!element || reducedMotion) return
+    if (!element || reducedMotion || leaving) return
     let frame = 0
     let start = 0
     const step = (timestamp: number): void => {
@@ -221,7 +356,7 @@ export function CheckPulse({ reducedMotion }: { reducedMotion: boolean }): React
     }
     frame = requestAnimationFrame(step)
     return () => cancelAnimationFrame(frame)
-  }, [reducedMotion])
+  }, [reducedMotion, leaving])
 
   return (
     <svg
@@ -235,6 +370,7 @@ export function CheckPulse({ reducedMotion }: { reducedMotion: boolean }): React
       strokeWidth="3"
       strokeLinecap="round"
       strokeLinejoin="round"
+      className={leaving ? 'bar-check-leave' : undefined}
       style={{
         transformOrigin: 'center',
         color: '#86efac',
@@ -242,8 +378,13 @@ export function CheckPulse({ reducedMotion }: { reducedMotion: boolean }): React
       }}
     >
       {/* pathLength=1 normalises the dash space so the draw-on keyframes in
-          bar.css can speak in fractions instead of measured pixels. */}
-      <path d="m5 12.5 4.5 4.5L19 7" pathLength={1} className="bar-check-draw" />
+          bar.css can speak in fractions instead of measured pixels. A leaving
+          ✓ is already drawn: no replaying the stroke on the way out. */}
+      <path
+        d="m5 12.5 4.5 4.5L19 7"
+        pathLength={1}
+        className={leaving ? undefined : 'bar-check-draw'}
+      />
     </svg>
   )
 }

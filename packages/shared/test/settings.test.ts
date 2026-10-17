@@ -31,6 +31,7 @@ describe('SettingsSchema', () => {
       sttModelId: null,
       polishModelId: null,
       externalEndpoint: null,
+      sttEndpoint: null,
       appearance: 'system',
       hubSidebarCollapsed: false,
       askRailCollapsed: false,
@@ -67,6 +68,10 @@ describe('SettingsSchema', () => {
 
   it('audio retention defaults to off — audio is never written to disk unasked', () => {
     expect(createDefaultSettings().audioRetention).toEqual({ mode: 'off' })
+  })
+
+  it('no transcription endpoint by default — audio never leaves the machine unasked', () => {
+    expect(createDefaultSettings().sttEndpoint).toBeNull()
   })
 
   it('meeting capture is off by default — recording is opted into, never discovered', () => {

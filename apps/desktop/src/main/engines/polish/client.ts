@@ -1,5 +1,5 @@
 import { POLISH, TIMEOUTS } from '../../config'
-import { isLoopbackHost, isPrivateHost, type FetchLike } from '../../net/fetch'
+import { classifyEndpoint, endpointHost, type FetchLike } from '../../net/fetch'
 import type { PolishRequest } from '../types'
 
 /**
@@ -92,21 +92,6 @@ export interface ChatCompletion {
   truncated: boolean
 }
 
-export type EndpointClass = 'loopback' | 'private' | 'public'
-
-/** Where a base URL points, for the warning badge in the engine status. */
-export function classifyEndpoint(baseUrl: string): EndpointClass {
-  let host: string
-  try {
-    host = new URL(baseUrl).hostname
-  } catch {
-    return 'public'
-  }
-  if (isLoopbackHost(host)) return 'loopback'
-  if (isPrivateHost(host)) return 'private'
-  return 'public'
-}
-
 /**
  * Human-readable warnings for a polish endpoint, or an empty array when it is
  * plain loopback. Surfaced in `EngineStatus.warnings`.
@@ -117,23 +102,14 @@ export function endpointWarnings(baseUrl: string): string[] {
       return []
     case 'private':
       return [
-        `Polishing sends transcripts to ${safeHost(baseUrl)}, which is on your local network ` +
+        `Polishing sends transcripts to ${endpointHost(baseUrl)}, which is on your local network ` +
           `rather than this machine. They leave the device.`,
       ]
     case 'public':
       return [
-        `Polishing sends transcripts to ${safeHost(baseUrl)}, which is a public internet host. ` +
+        `Polishing sends transcripts to ${endpointHost(baseUrl)}, which is a public internet host. ` +
           `This breaks Murmur's local-only guarantee — use it only if you trust that endpoint.`,
       ]
-  }
-}
-
-function safeHost(baseUrl: string): string {
-  try {
-    const url = new URL(baseUrl)
-    return `${url.protocol}//${url.host}`
-  } catch {
-    return '<invalid URL>'
   }
 }
 

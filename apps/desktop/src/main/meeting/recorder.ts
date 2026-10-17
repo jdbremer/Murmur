@@ -368,14 +368,14 @@ export class MeetingRecorder extends EventEmitter<MeetingRecorderEvents> {
         // the gate — a stretch quiet enough to hold no words but loud enough to
         // look like someone might be speaking.
         //
-        // Not on whisper.cpp's scores, though. The margin (0.06) was fitted to
-        // Granite Speech; for the same judgement on Whisper, stripHallucinatedTail
-        // allows 0.25, four times the gap, because Whisper's confidence swings
-        // far more between honest segments. Whisper never reached this check
-        // before — it was asked for a response format with no scores in it — so
-        // withholding them keeps its meetings as they were until a margin is
-        // measured for Whisper.
-        const score = engine.id === 'whisper-cpp' ? null : transcript.avgLogProb
+        // Only on the scores the margin was fitted to. It (0.06) comes from
+        // Granite Speech through the ONNX host; for the same judgement on
+        // Whisper, stripHallucinatedTail allows 0.25, four times the gap,
+        // because Whisper's confidence swings far more between honest segments
+        // — and a user-supplied endpoint's scale is anybody's guess. Every other
+        // engine's scores are withheld, which keeps their meetings exactly as
+        // they were until a margin is measured for them.
+        const score = engine.id === 'onnx-runtime' ? transcript.avgLogProb : null
         if (session.confidence.isInvention(text, score)) {
           this.#log.info(`dropped a likely invention: ${JSON.stringify(text)}`)
           return

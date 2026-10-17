@@ -246,9 +246,11 @@ export const AppearanceSchema = z.enum(['system', 'light', 'dark'])
 export type Appearance = z.infer<typeof AppearanceSchema>
 
 /**
- * An OpenAI-compatible endpoint to use for polishing instead of the bundled
- * llama-server (PLAN §7.1). Callers must still enforce the loopback/RFC-1918
- * warning — this schema only describes the shape.
+ * An OpenAI-compatible endpoint to use instead of a bundled sidecar: the
+ * polish slot's `/v1/chat/completions` server, or the speech slot's
+ * `/v1/audio/transcriptions` one (PLAN §7.1, §6.1). `baseUrl` is the origin
+ * without the `/v1` prefix, as the sidecar clients take it. Callers must still
+ * enforce the loopback/RFC-1918 warning — this schema only describes the shape.
  */
 export const ExternalEndpointSchema = z.object({
   baseUrl: z.url(),
@@ -390,6 +392,17 @@ const settingsFields = {
   /** Catalog id of the active polish model; `null` when polishing is off. */
   polishModelId: z.string().min(1).nullable(),
   externalEndpoint: ExternalEndpointSchema.nullable(),
+  /**
+   * An OpenAI-compatible transcription endpoint to dictate through instead of a
+   * local speech model — `fermion serve phonon-2`, a whisper.cpp server someone
+   * else started, a company box (PLAN §6.1, §8 "Custom models").
+   *
+   * Its own field rather than a mode on `externalEndpoint`, because the two
+   * stages are separate decisions and separate APIs: nobody who points
+   * dictation at a speech server on another machine thereby means to send their
+   * polished prose to it as well.
+   */
+  sttEndpoint: ExternalEndpointSchema.nullable(),
   appearance: AppearanceSchema,
   /**
    * Hub chrome the user has folded away.
@@ -460,6 +473,7 @@ export const SettingsSchema = z.object({
   sttModelId: settingsFields.sttModelId.default(null),
   polishModelId: settingsFields.polishModelId.default(null),
   externalEndpoint: settingsFields.externalEndpoint.default(null),
+  sttEndpoint: settingsFields.sttEndpoint.default(null),
   appearance: settingsFields.appearance.default('system'),
   hubSidebarCollapsed: settingsFields.hubSidebarCollapsed.default(false),
   askRailCollapsed: settingsFields.askRailCollapsed.default(false),
@@ -475,7 +489,8 @@ export type Settings = z.infer<typeof SettingsSchema>
 
 /**
  * A sparse update. Omitted keys are left untouched; nested objects
- * (`hotkey`, `externalEndpoint`) are replaced wholesale, not deep-merged.
+ * (`hotkey`, `externalEndpoint`, `sttEndpoint`) are replaced wholesale, not
+ * deep-merged.
  */
 export const SettingsPatchSchema = z.object(settingsFields).partial()
 export type SettingsPatch = z.infer<typeof SettingsPatchSchema>

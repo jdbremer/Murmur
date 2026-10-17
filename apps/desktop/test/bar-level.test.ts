@@ -9,6 +9,7 @@ import {
   checkPulseScale,
   DECAY_MS,
   LevelEnvelope,
+  settle,
   shimmerPosition,
   WaveformHistory,
   waveOffsets,
@@ -160,6 +161,33 @@ describe('shimmerPosition', () => {
   it('enters and leaves off the ends of the pill', () => {
     expect(shimmerPosition(0, 1000)).toBeLessThan(0)
     expect(shimmerPosition(999, 1000)).toBeGreaterThan(1)
+  })
+})
+
+describe('settle — the hand-off curve', () => {
+  it('runs 0 → 1 over the hand-off and clamps outside it', () => {
+    expect(settle(0, 200)).toBe(0)
+    expect(settle(200, 200)).toBe(1)
+    expect(settle(-5, 200)).toBe(0)
+    expect(settle(999, 200)).toBe(1)
+  })
+
+  it('eases out: committed early, settled late', () => {
+    expect(settle(100, 200)).toBeGreaterThan(0.5)
+    expect(settle(50, 200)).toBeGreaterThan(0.25)
+  })
+
+  it('is monotonic', () => {
+    let last = 0
+    for (let ms = 0; ms <= 240; ms += 8) {
+      const value = settle(ms, 240)
+      expect(value).toBeGreaterThanOrEqual(last)
+      last = value
+    }
+  })
+
+  it('treats a zero-length hand-off as already done', () => {
+    expect(settle(0, 0)).toBe(1)
   })
 })
 

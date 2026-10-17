@@ -23,7 +23,7 @@ import {
   type SttOptions,
   type UtteranceOptions,
 } from '../types'
-import { normaliseTranscript, stripHallucinatedTail } from './transcript'
+import { averageLogProb, transcriptFromResponse, type TranscriptionResponse } from './transcript'
 import { encodeWav } from './wav'
 
 /**
@@ -53,11 +53,6 @@ import { encodeWav } from './wav'
  */
 
 export const WHISPER_SERVER_BINARY = 'whisper-server'
-
-interface WhisperResponse {
-  text?: string
-  segments?: { text?: string; avg_logprob?: number }[]
-}
 
 export interface WhisperEngineOptions {
   /** `process.resourcesPath` — where packaged binaries live. */
@@ -208,7 +203,7 @@ export class WhisperCppEngine implements SttEngine {
       throw new Error(`whisper-server returned ${response.status} ${response.statusText}`)
     }
 
-    const payload = (await response.json()) as WhisperResponse
+    const payload = (await response.json()) as TranscriptionResponse
     const { text, dropped } = transcriptFromResponse(payload)
     if (dropped) {
       this.#log.debug(`dropped a hallucinated tail → ${redact(dropped)}`)
@@ -313,34 +308,6 @@ export function inferenceForm(
 }
 
 /**
- * The transcript in a whisper-server response, with an invented tail removed.
- *
- * Whisper invents a short agreeable sentence when an utterance ends in
- * near-silence — "Okay." "Yeah." "Thank you." The guard needs the segments to
- * see it, so the text is rebuilt from them rather than taken from
- * `payload.text`, which has already flattened them together.
- */
-export function transcriptFromResponse(payload: WhisperResponse): {
-  text: string
-  dropped: string | null
-} {
-  const segments = (payload.segments ?? []).map((segment) => ({
-    text: segment.text,
-    avgLogProb: segment.avg_logprob,
-  }))
-  const stripped = stripHallucinatedTail(segments)
-
-  // Not `.trim()`: whisper.cpp joins its segments with newlines and a segment
-  // boundary is a pause, so trimming the ends leaves a line break wherever
-  // the speaker drew breath. See transcript.ts.
-  const joined =
-    stripped.segments.length > 0
-      ? stripped.segments.map((segment) => segment.text ?? '').join(' ')
-      : (payload.text ?? '')
-  return { text: normaliseTranscript(joined), dropped: stripped.dropped }
-}
-
-/**
  * Turn Dictionary terms into Whisper's `initial_prompt` (PLAN §6.4).
  *
  * Whisper conditions on the prompt as if it were the transcript's preceding
@@ -360,13 +327,4 @@ export function buildInitialPrompt(vocabulary: readonly string[], maxChars = 800
     length += cost
   }
   return terms.join(', ')
-}
-
-/** Mean of the per-segment `avg_logprob` values whisper.cpp reports. */
-export function averageLogProb(payload: WhisperResponse): number | null {
-  const values = (payload.segments ?? [])
-    .map((segment) => segment.avg_logprob)
-    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
-  if (values.length === 0) return null
-  return values.reduce((sum, value) => sum + value, 0) / values.length
 }

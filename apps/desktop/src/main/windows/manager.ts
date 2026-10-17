@@ -120,6 +120,13 @@ export class WindowManager {
    */
   showBar(): void {
     const window = this.bar()
+    if (this.#barWarming) {
+      // A dictation (or a change of mode) needs the window for real. It is
+      // already ordered in for the rehearsal; give it its alpha back and let
+      // the ordinary path carry on.
+      this.#finishBarWarmup()
+      window.setOpacity(1)
+    }
     if (!window.isVisible()) {
       const wanted = repositionBar(window, this.#barLayout())
       window.showInactive()
@@ -147,7 +154,58 @@ export class WindowManager {
   }
 
   hideBar(): void {
-    if (this.#bar && !this.#bar.isDestroyed() && this.#bar.isVisible()) this.#bar.hide()
+    if (!this.#bar || this.#bar.isDestroyed()) return
+    const warming = this.#barWarming
+    this.#finishBarWarmup()
+    if (this.#bar.isVisible()) this.#bar.hide()
+    // After the hide, never before: restoring the alpha on a visible window
+    // would flash the rehearsal onto the screen for a frame.
+    if (warming) this.#bar.setOpacity(1)
+  }
+
+  /**
+   * The start-up rehearsal (PLAN §2.1 "warm start").
+   *
+   * The pill's first dictation after an install, an Electron upgrade or a macOS
+   * update used to stall for 150–600 ms several times over: every drawing it
+   * makes — the blurred halo, the glow, the gradient wave, the ✓ — needs a GPU
+   * pipeline compiled on first use, and Metal compiles them on demand, on the
+   * GPU process's main thread, while the capsule is mid-morph. So the Bar
+   * renderer rehearses every state once, at 2% opacity, as soon as it mounts.
+   *
+   * A rehearsal only rasterises if the window is composited, and in the
+   * show-while-dictating mode the window is hidden at boot. This orders it in
+   * fully transparent — `setOpacity` is an NSWindow alpha the compositor never
+   * sees, so Chromium draws every frame — and {@link endBarWarmup} hides it
+   * again once the renderer reports in, or `onTimeout` fires. A real dictation
+   * arriving mid-rehearsal just restores the alpha: see {@link showBar}.
+   */
+  beginBarWarmup(onTimeout: () => void, timeoutMs = 4_000): void {
+    const window = this.bar()
+    if (window.isVisible() || this.#barWarming) return
+    this.#barWarming = true
+    window.setOpacity(0)
+    const wanted = repositionBar(window, this.#barLayout())
+    window.showInactive()
+    anchorBar(window, wanted)
+    this.#barWarmupTimer = setTimeout(onTimeout, timeoutMs)
+    this.#barWarmupTimer.unref?.()
+  }
+
+  /** Take the rehearsal window down again and give the pill its alpha back. */
+  endBarWarmup(): void {
+    if (this.#barWarming) this.hideBar()
+  }
+
+  #barWarming = false
+  #barWarmupTimer: NodeJS.Timeout | null = null
+
+  #finishBarWarmup(): void {
+    this.#barWarming = false
+    if (this.#barWarmupTimer) {
+      clearTimeout(this.#barWarmupTimer)
+      this.#barWarmupTimer = null
+    }
   }
 
   /**
