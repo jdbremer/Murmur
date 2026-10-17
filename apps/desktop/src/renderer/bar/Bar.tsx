@@ -227,10 +227,23 @@ export function Bar(): React.JSX.Element | null {
   // The start-up rehearsal (WARMUP): every drawing once, invisibly, so the
   // first real dictation finds its GPU pipelines already compiled.
   const [warming, setWarming] = useState(true)
-  const onWarmedUp = useCallback(() => {
-    setWarming(false)
-    window.murmur.bar.warmedUp()
-  }, [])
+  const onWarmedUp = useCallback(() => setWarming(false), [])
+  // Main hides the window it lent for the rehearsal as soon as this lands, and
+  // a hidden window shows its last drawn frame again when it is next ordered
+  // in. Reported straight away, the hide landed 5–50 ms before the away frame
+  // was drawn, so the frame kept was the pill's stage still lent to the
+  // rehearsal: the resting capsule at full opacity. So report three frames
+  // late: the one that draws the away stage, and two for the compositor to
+  // put it on screen.
+  useEffect(() => {
+    if (warming) return
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => window.murmur.bar.warmedUp())
+      })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [warming])
 
   // -- entrance / exit -------------------------------------------------------
   // `visible` flips instantly; `present` lingers for EXIT_MS so the capsule can
