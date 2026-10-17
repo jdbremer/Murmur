@@ -438,43 +438,89 @@
       "org": "NVIDIA",
       "origin": "US",
       "license": "CC-BY-4.0",
-      "sizeBytes": 631462259,
+      "sizeBytes": 959217967,
       "ramTierGb": 8,
       "languages": ["en", "multi"],
       "quant": "int8",
       "files": [
         {
-          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3/encoder.onnx",
-          "sha256": "41ded91d5d62ba1ac10318129daf4390d1241bed744d1845c9a8c72f852f9cdd",
-          "bytes": 613749291,
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3-r2/encoder.onnx",
+          "sha256": "4977d56caab0a33fe5c113e8d04bb9a4358a84a313eb4b53f6287036e81c2072",
+          "bytes": 905506014,
           "filename": "encoder.onnx"
         },
         {
-          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3/decoder.onnx",
-          "sha256": "8ba79921d1212827e9cb35c19d7787e8ca52366caf24258c60e9a29a09969adb",
-          "bytes": 12311563,
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3-r2/decoder.onnx",
+          "sha256": "fabbf33e2ecae1b643b16776bdf2b2e4e7a7f7e6d5986091c9d1710de72c3ddb",
+          "bytes": 47696594,
           "filename": "decoder.onnx"
         },
         {
-          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3/joint.onnx",
-          "sha256": "15012eb1183e53c559b59f2f957113d93754345730d86363bf337bbc8c64ca78",
-          "bytes": 5322212,
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3-r2/joint.onnx",
+          "sha256": "cf621eabd9ddbf94d09c8c8b78c61526a78d5159ed7151a90f7673b8f78a3236",
+          "bytes": 5936108,
           "filename": "joint.onnx"
         },
         {
-          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3/config.json",
-          "sha256": "85fa61ded27f6ea7aa20137de5a3ab7d1ebd5a9c245194a2e47ae67ab823fd93",
-          "bytes": 539,
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3-r2/config.json",
+          "sha256": "1422afce06846ceedee91ae6c15f0e2f4eb9b635fedc655855c909bea1148f56",
+          "bytes": 597,
           "filename": "config.json"
         },
         {
-          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3/vocab.json",
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-tdt-0.6b-v3-r2/vocab.json",
           "sha256": "3eb2f73e8853dce5156c2ed97c0b1bb84eb4ebd201eb1761d15977fc1ea31490",
           "bytes": 78654,
           "filename": "vocab.json"
         }
       ],
-      "notes": "Weights are NVIDIA's, unmodified, from nvidia/parakeet-tdt-0.6b-v3 (CC-BY-4.0). NVIDIA publishes .nemo, safetensors and a GGUF but no ONNX, so the conversion is Murmur's own: exported by scripts/models/export_parakeet.py in this repository and hosted on its own releases rather than a third-party re-upload, so \u201cwho converted this\u201d has an answer you can go and check. Quantised per-channel: plain int8 scored 8 of 10 exact against the reference and turned \u201cPlease add murmur\u201d into \u201cPlead murmur\u201d, where per-channel scores 10 of 10 at the same size. A transducer also stays silent through silence instead of inventing text, which matters most for meeting capture, where most of an hour is nobody speaking."
+      "notes": "Weights are NVIDIA's, unmodified, from nvidia/parakeet-tdt-0.6b-v3 (CC-BY-4.0). NVIDIA publishes .nemo, safetensors and a GGUF but no ONNX, so the conversion is Murmur's own: exported by scripts/models/export_parakeet.py in this repository and hosted on its own releases rather than a third-party re-upload, so \u201cwho converted this\u201d has an answer you can go and check. Quantised block-wise (int8 in blocks of 32, each with its own scale), from revision 541d1f99. The first release of this entry used per-channel dynamic int8, which matched PyTorch on synthesised sentences but not on real speech: on 500 public clips from five Open ASR Leaderboard sets it averaged 12.4% WER, against 8.5% for these files, which cost about 330 MB more. These give the same transcript as PyTorch on all 11 parity clips. A transducer also stays silent through silence instead of inventing text, which matters most for meeting capture, where most of an hour is nobody speaking."
+    },
+    {
+      "id": "parakeet-ultra-int8",
+      "kind": "stt",
+      "engine": "onnx-runtime",
+      "displayName": "Parakeet Ultra 0.6B",
+      "org": "Moondream",
+      "origin": "US",
+      "license": "CC-BY-4.0",
+      "sizeBytes": 959218010,
+      "ramTierGb": 8,
+      "languages": ["en", "multi"],
+      "quant": "int8",
+      "files": [
+        {
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-ultra/encoder.onnx",
+          "sha256": "50eb59f591f20a0b0162ef0dd5b2ecbce8330781390ac50c6a992a0dc03c3ed3",
+          "bytes": 905506014,
+          "filename": "encoder.onnx"
+        },
+        {
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-ultra/decoder.onnx",
+          "sha256": "2ffec83955cfb82739ad87a5f863363b41aeef0da4f749af081a11b8fc60d2b6",
+          "bytes": 47696594,
+          "filename": "decoder.onnx"
+        },
+        {
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-ultra/joint.onnx",
+          "sha256": "a484ef69f4e0347cfd5debc2c95e1dafba9c04b3f35ea08e7b268ff4ddad4b2a",
+          "bytes": 5936108,
+          "filename": "joint.onnx"
+        },
+        {
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-ultra/config.json",
+          "sha256": "f11a4742b02bc4db04b47101c133de8be709304fbc6e7a9b563b961ace5b6dfa",
+          "bytes": 640,
+          "filename": "config.json"
+        },
+        {
+          "url": "https://github.com/jdbremer/Murmur/releases/download/models-parakeet-ultra/vocab.json",
+          "sha256": "3eb2f73e8853dce5156c2ed97c0b1bb84eb4ebd201eb1761d15977fc1ea31490",
+          "bytes": 78654,
+          "filename": "vocab.json"
+        }
+      ],
+      "notes": "Weights are Moondream's (M87 Labs, Inc., Seattle), unmodified, from moondream/parakeet-ultra at revision 73175eb7 (CC-BY-4.0): a post-training of NVIDIA's Parakeet-TDT 0.6B v3 with the same architecture, tokenizer and 25 languages, published as weights only. The conversion is Murmur's own: exported by scripts/models/export_parakeet.py in this repository, with the feature extractor and tokenizer taken from nvidia/parakeet-tdt-0.6b-v3 after checking the tokenizer files are identical, and hosted on its own release rather than a third-party re-upload. The weights also carry a small voice-activity head that the transducer does not use, which the export leaves out. Quantised block-wise (int8 in blocks of 32, each with its own scale), because the per-channel recipe v3 first shipped with measurably costs accuracy on real speech. It gives the same transcript as PyTorch on all 11 parity clips, and on 500 public clips from five Open ASR Leaderboard sets it averages 8.0% WER, against 8.5% for Parakeet-TDT 0.6B v3 quantised the same way. Not on the Open ASR Leaderboard itself; Moondream's own figures, better than v3 on every set they report, are on the model card."
     },
     {
       "id": "granite-speech-5.0-470m-turboctc-int8",

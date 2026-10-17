@@ -48,15 +48,21 @@ describe('resources/catalog/models.json', () => {
     expect(polish.length).toBeGreaterThan(0)
   })
 
-  it('says who converted Parakeet, since it is the one entry we built ourselves', () => {
-    // Every other entry points at weights their publisher packaged. This one is
-    // NVIDIA's weights in a container Murmur produced, so the file has to answer
-    // "who converted this" rather than leave it to a commit message.
-    const parakeet = catalog.models.find((model) => model.id.includes('parakeet'))
-    expect(parakeet).toBeDefined()
-    expect(parakeet?.org).toBe('NVIDIA')
-    expect(parakeet?.license).toBe('CC-BY-4.0')
-    expect(parakeet?.notes ?? '').toContain('export_parakeet.py')
+  it('says who converted each Parakeet, since those are the entries we built ourselves', () => {
+    // Every other entry points at weights their publisher packaged. These are
+    // the publisher's weights in a container Murmur produced, so the file has to
+    // answer "who converted this" rather than leave it to a commit message.
+    const publishers: Record<string, string> = {
+      'parakeet-tdt-0.6b-v3-int8': 'NVIDIA',
+      'parakeet-ultra-int8': 'Moondream',
+    }
+    const parakeets = catalog.models.filter((model) => model.id.includes('parakeet'))
+    expect(parakeets.map((model) => model.id).sort()).toEqual(Object.keys(publishers).sort())
+    for (const parakeet of parakeets) {
+      expect(parakeet.org, parakeet.id).toBe(publishers[parakeet.id])
+      expect(parakeet.license, parakeet.id).toBe('CC-BY-4.0')
+      expect(parakeet.notes ?? '', parakeet.id).toContain('export_parakeet.py')
+    }
     expect(catalog.notes ?? '').toContain('export-parakeet.md')
   })
 
