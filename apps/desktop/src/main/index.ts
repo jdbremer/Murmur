@@ -755,7 +755,8 @@ async function bootstrap(): Promise<void> {
       previous.polishModelId !== next.polishModelId ||
       previous.polishingLevel !== next.polishingLevel ||
       previous.language !== next.language ||
-      JSON.stringify(previous.externalEndpoint) !== JSON.stringify(next.externalEndpoint)
+      JSON.stringify(previous.externalEndpoint) !== JSON.stringify(next.externalEndpoint) ||
+      JSON.stringify(previous.sttEndpoint) !== JSON.stringify(next.sttEndpoint)
     ) {
       void engines.apply(next)
     }

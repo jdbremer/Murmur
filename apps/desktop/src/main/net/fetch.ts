@@ -342,3 +342,35 @@ export function isPrivateHost(host: string): boolean {
   if (a === 169 && b === 254) return true
   return false
 }
+
+export type EndpointClass = 'loopback' | 'private' | 'public'
+
+/**
+ * Where a user-configured endpoint points.
+ *
+ * Here rather than beside either engine, because both external engines ask the
+ * same question of a base URL and only the wording of the answer differs — the
+ * polish slot warns about transcripts leaving the machine, the speech slot about
+ * the recording itself. The predicates it is built on are the two above.
+ */
+export function classifyEndpoint(baseUrl: string): EndpointClass {
+  let host: string
+  try {
+    host = new URL(baseUrl).hostname
+  } catch {
+    return 'public'
+  }
+  if (isLoopbackHost(host)) return 'loopback'
+  if (isPrivateHost(host)) return 'private'
+  return 'public'
+}
+
+/** `scheme://host:port` of an endpoint, for a warning line. Never its path. */
+export function endpointHost(baseUrl: string): string {
+  try {
+    const url = new URL(baseUrl)
+    return `${url.protocol}//${url.host}`
+  } catch {
+    return '<invalid URL>'
+  }
+}

@@ -9,7 +9,8 @@ import {
   type PolishRequest,
   type PolishResult,
 } from '../types'
-import { ChatClient, classifyEndpoint, endpointWarnings } from './client'
+import { classifyEndpoint } from '../../net/fetch'
+import { ChatClient, endpointWarnings } from './client'
 import { unwrapModelOutput, unwrapTranscript } from './prompt'
 
 /**

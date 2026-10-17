@@ -60,9 +60,15 @@ export interface UtteranceOptions {
 export type StatusListener = (status: EngineStatus) => void
 
 export interface SttEngine {
-  readonly id: ModelEngine
-  /** Make `model` resident. Safe to call with the model already loaded. */
-  load(model: ModelRef, options: SttOptions): Promise<void>
+  readonly id: ModelEngine | 'external'
+  /**
+   * Make `model` resident. Safe to call with the model already loaded.
+   *
+   * `null` for an engine that has no local files — a user-supplied
+   * transcription endpoint, where the model lives on the other side of the HTTP
+   * call. Same shape as {@link PolishEngine.load} for the same reason.
+   */
+  load(model: ModelRef | null, options: SttOptions): Promise<void>
   transcribe(pcm: Float32Array, options: UtteranceOptions): Promise<Transcript>
   unload(): Promise<void>
   status(): EngineStatus

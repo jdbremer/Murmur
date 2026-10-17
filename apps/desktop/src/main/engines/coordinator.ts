@@ -12,6 +12,7 @@ import type { ModelManager } from '../models/manager'
 import { allSidecarPresence } from './install-sidecar'
 import { LlamaCppPolishEngine } from './polish/llama-cpp'
 import { ExternalPolishEngine } from './polish/external'
+import { ExternalSttEngine } from './stt/external'
 import { OnnxRuntimeEngine } from './stt/onnx-runtime'
 import { WhisperCppEngine } from './stt/whisper-cpp'
 import type { PolishEngine, SttEngine } from './types'
@@ -59,6 +60,16 @@ export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
   #polishStatus: EngineStatus = createEnginesStatus().polish
   #unsubscribeStt: (() => void) | null = null
   #unsubscribePolish: (() => void) | null = null
+  /**
+   * The endpoint each external engine was built around, serialised.
+   *
+   * An external engine is constructed for one endpoint, so a changed URL, key
+   * or model id needs a new engine rather than a reload. Comparing engine ids
+   * alone kept the old one — which is how editing the polish endpoint used to
+   * do nothing until the app restarted.
+   */
+  #sttEndpointKey: string | null = null
+  #polishEndpointKey: string | null = null
   /** Serialises `apply()` calls so two settings changes cannot interleave. */
   #applying: Promise<void> = Promise.resolve()
   /**
@@ -127,6 +138,24 @@ export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
   // -- STT -----------------------------------------------------------------
 
   async #applyStt(settings: Settings): Promise<void> {
+    // A transcription endpoint wins over a local model when configured — the
+    // precedence the polish slot already gives its endpoint (PLAN §6.1, §7.1).
+    if (settings.sttEndpoint) {
+      const key = JSON.stringify(settings.sttEndpoint)
+      if (this.#stt?.id !== 'external' || this.#sttEndpointKey !== key) {
+        await this.#disposeStt()
+        this.#stt = new ExternalSttEngine({ endpoint: settings.sttEndpoint })
+        this.#sttEndpointKey = key
+        this.#unsubscribeStt = this.#stt.onStatusChange((status) => this.#setStt(status))
+      }
+      await this.#stt.load(null, {
+        language: settings.language,
+        vocabulary: this.#options.dictionary(),
+      })
+      this.#setStt(this.#stt.status())
+      return
+    }
+
     const modelId = settings.sttModelId
     if (!modelId) {
       await this.#disposeStt()
@@ -182,9 +211,11 @@ export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
   async #applyPolish(settings: Settings): Promise<void> {
     // An external endpoint wins over a local model when configured (PLAN §7.1).
     if (settings.externalEndpoint && settings.polishingLevel !== 'off') {
-      if (this.#polish?.id !== 'external') {
+      const key = JSON.stringify(settings.externalEndpoint)
+      if (this.#polish?.id !== 'external' || this.#polishEndpointKey !== key) {
         await this.#disposePolish()
         this.#polish = new ExternalPolishEngine({ endpoint: settings.externalEndpoint })
+        this.#polishEndpointKey = key
         this.#unsubscribePolish = this.#polish.onStatusChange((status) => this.#setPolish(status))
       }
       await this.#polish.load(null, { modelId: settings.externalEndpoint.model })
@@ -247,6 +278,7 @@ export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
   async #disposeStt(): Promise<void> {
     this.#unsubscribeStt?.()
     this.#unsubscribeStt = null
+    this.#sttEndpointKey = null
     const engine = this.#stt
     this.#stt = null
     if (engine) await engine.dispose()
@@ -255,6 +287,7 @@ export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
   async #disposePolish(): Promise<void> {
     this.#unsubscribePolish?.()
     this.#unsubscribePolish = null
+    this.#polishEndpointKey = null
     const engine = this.#polish
     this.#polish = null
     if (engine) await engine.dispose()

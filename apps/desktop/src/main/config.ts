@@ -132,6 +132,13 @@ export const TIMEOUTS = {
   sidecarHealthMs: 30_000,
   /** One HTTP request to a sidecar (excludes the stage timeout above). */
   sidecarRequestMs: 60_000,
+  /**
+   * Reachability probe against a user-supplied endpoint, on `load`. Short on
+   * purpose: it runs while the Hub waits to say whether dictation will work,
+   * and a server that needs more than this to answer `/v1/models` is a server
+   * the next utterance would time out against anyway.
+   */
+  endpointProbeMs: 5_000,
   /** SIGTERM → SIGKILL escalation window when stopping a sidecar. */
   sidecarShutdownMs: 4_000,
 } as const

@@ -40,6 +40,8 @@ vi.mock('../src/main/engines/sidecar', () => ({
 vi.mock('../src/main/net/fetch', () => ({
   isLoopbackHost: () => true,
   isPrivateHost: () => false,
+  classifyEndpoint: () => 'loopback',
+  endpointHost: (baseUrl: string) => baseUrl,
   loopbackFetch: async (_url: unknown, init: { body: string; signal: AbortSignal }) => {
     fake.calls.push(JSON.parse(init.body))
     if (fake.response) return fake.response(init.signal)
