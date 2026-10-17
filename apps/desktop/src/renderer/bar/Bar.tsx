@@ -514,13 +514,19 @@ export function Bar(): React.JSX.Element | null {
   return (
     <div
       className="bar-stage relative flex h-full w-full flex-col items-center justify-end"
-      data-leaving={visible ? undefined : 'true'}
+      // The exit animation ends at opacity 0 too, so it stands down for the
+      // rehearsal for the same reason `data-away` does (below).
+      data-leaving={visible || (away && warming) ? undefined : 'true'}
       // Away, the pill is kept rather than unmounted. Mounting it fresh on the
       // first key press — a new canvas, two new light layers to rasterise —
       // cost a dropped frame on the first dictation in show-while-dictating
       // mode, measured six runs in seven. Kept, the rehearsal and every later
       // show find it already built; bar.css restarts the entrance on return.
-      data-away={away ? 'true' : undefined}
+      // Not while warming: `data-away` is opacity 0, the compositor skips the
+      // whole subtree, and the rehearsal inside it would draw nothing. The
+      // window main lends for the rehearsal is itself at alpha 0, so nothing
+      // shows either way.
+      data-away={away && !warming ? 'true' : undefined}
       // The floor: room under the capsule for its light to fade out on the
       // desktop rather than be cut off by the window's edge (PILL.floor).
       style={{ paddingBottom: PILL.floor }}
