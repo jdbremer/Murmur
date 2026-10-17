@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  BAR_FLOOR,
   BAR_HEIGHT,
   BAR_MARGIN_BOTTOM,
   BAR_WIDTH,
@@ -10,7 +11,7 @@ import {
   NUB_WIDTH,
   type DisplayRects,
 } from '../src/main/windows/bar-layout'
-import { NUB } from '../src/renderer/bar/visual'
+import { NUB, PILL } from '../src/renderer/bar/visual'
 
 /**
  * Where the indicator's window lands.
@@ -41,7 +42,7 @@ describe('the pill', () => {
     expect(bounds.x + BAR_WIDTH / 2).toBe(720)
     // Above the work area's bottom edge, not the panel's — otherwise the
     // capsule sits on top of the Dock icons it covers.
-    expect(bounds.y + BAR_HEIGHT + BAR_MARGIN_BOTTOM).toBe(830)
+    expect(bounds.y + BAR_HEIGHT - BAR_FLOOR + BAR_MARGIN_BOTTOM).toBe(830)
   })
 
   it('ignores the corner setting', () => {
@@ -50,10 +51,17 @@ describe('the pill', () => {
     expect(left).toEqual(right)
   })
 
+  it('drops the window by the floor the renderer stands the pill on', () => {
+    // Two constants, one number: main lowers the window by it and the
+    // renderer raises the pill by it. Drift, and the pill moves on screen by
+    // the difference — or its light is cut off by the window's edge.
+    expect(PILL.floor).toBe(BAR_FLOOR)
+  })
+
   it('follows a display that does not start at the origin', () => {
     const bounds = barWindowBounds(external, { style: 'pill', corner: 'bottomLeft' })
     expect(bounds.x + BAR_WIDTH / 2).toBe(1440 + 1280)
-    expect(bounds.y + BAR_HEIGHT + BAR_MARGIN_BOTTOM).toBe(-180 + 1440)
+    expect(bounds.y + BAR_HEIGHT - BAR_FLOOR + BAR_MARGIN_BOTTOM).toBe(-180 + 1440)
   })
 })
 

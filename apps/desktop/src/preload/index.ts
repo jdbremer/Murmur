@@ -90,6 +90,7 @@ const api: MurmurApi = {
 
   bar: {
     setPointerRegion: (region) => ipc.send('bar.pointerRegion', region),
+    warmedUp: () => ipc.send('bar.warmedUp', {}),
   },
 
   models: {

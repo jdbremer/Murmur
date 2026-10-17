@@ -10,10 +10,11 @@ import {
   DECAY_MS,
   LevelEnvelope,
   shimmerPosition,
+  rippleRise,
+  spectrumHeight,
   WaveformHistory,
-  waveOffsets,
 } from '../src/renderer/bar/level'
-import { BAR } from '../src/renderer/bar/visual'
+import { BAR, PILL } from '../src/renderer/bar/visual'
 
 describe('LevelEnvelope', () => {
   it('starts silent', () => {
@@ -183,44 +184,76 @@ describe('checkPulseScale', () => {
   })
 })
 
-describe("waveOffsets — the pill's live wave", () => {
-  it('is a dead-flat line in silence, whatever the clock says', () => {
-    // Silence must cost no motion at all: the resting sliver is a hairline,
-    // and at level 0 the wave is exactly that hairline, perfectly still.
-    for (const t of [0, 300, 1_500, 9_999]) {
-      for (const y of waveOffsets(0, t, 24)) expect(y).toBe(0)
+describe("spectrumHeight — the pill's live bars", () => {
+  it('is a still row of dots in silence, whatever the jitter says', () => {
+    // A pause in speech must be perfectly motionless: every bar exactly the
+    // minimum, so nothing catches the eye while you think.
+    for (let index = 0; index < PILL.bars; index += 1) {
+      for (const jitter of [0.5, 0.73, 1]) {
+        expect(spectrumHeight(0, index, PILL.bars, jitter)).toBe(PILL.barMin)
+      }
     }
   })
 
-  it('pins both ends to the centreline so it fades into the glass', () => {
-    const offsets = waveOffsets(1, 400, 24)
-    expect(offsets[0]).toBeCloseTo(0, 6)
-    expect(offsets[offsets.length - 1]).toBeCloseTo(0, 6)
-  })
-
-  it('stays well inside the capsule at every level', () => {
+  it('stays inside the capsule at every level', () => {
     for (const level of [0, 0.3, 0.7, 1, 4, -2, Number.NaN]) {
-      for (const y of waveOffsets(level, 700, 40)) {
-        expect(Math.abs(y)).toBeLessThanOrEqual(BAR.waveAmplitude + 1e-9)
-        // Never touching the rim of a 12 px capsule.
-        expect(Math.abs(y)).toBeLessThan(BAR.activeHeight / 2)
+      for (let index = 0; index < PILL.bars; index += 1) {
+        const height = spectrumHeight(level, index, PILL.bars, 1)
+        expect(height).toBeGreaterThanOrEqual(PILL.barMin)
+        expect(height).toBeLessThanOrEqual(PILL.barMax)
       }
     }
   })
 
   it('swells with the voice', () => {
-    const peak = (level: number): number => Math.max(...waveOffsets(level, 500, 40).map(Math.abs))
-    expect(peak(0.9)).toBeGreaterThan(peak(0.3))
-    expect(peak(0.3)).toBeGreaterThan(0)
+    const middle = (PILL.bars - 1) / 2
+    expect(spectrumHeight(0.9, middle)).toBeGreaterThan(spectrumHeight(0.3, middle))
+    expect(spectrumHeight(0.3, middle)).toBeGreaterThan(PILL.barMin)
   })
 
-  it('travels: the same voice draws a different curve a moment later', () => {
-    expect(waveOffsets(0.8, 0, 24)).not.toEqual(waveOffsets(0.8, 600, 24))
+  it('is tallest in the middle and tapers into the glass', () => {
+    const level = 0.5
+    const middle = (PILL.bars - 1) / 2
+    expect(spectrumHeight(level, middle)).toBeGreaterThan(spectrumHeight(level, 0))
+    expect(spectrumHeight(level, 0)).toBeCloseTo(spectrumHeight(level, PILL.bars - 1), 9)
   })
 
-  it('never simply repeats, so the crests do not read as a test signal', () => {
-    const a = waveOffsets(0.8, 0, 32)
-    const b = waveOffsets(0.8, BAR.wavePeriodMs, 32)
-    expect(a.every((y, i) => Math.abs(y - (b[i] ?? 0)) < 1e-9)).toBe(false)
+  it('takes its texture from the jitter', () => {
+    const middle = (PILL.bars - 1) / 2
+    expect(spectrumHeight(0.5, middle, PILL.bars, 0.5)).toBeLessThan(
+      spectrumHeight(0.5, middle, PILL.bars, 1),
+    )
+  })
+})
+
+describe('rippleRise — the transcribing ripple', () => {
+  it('stays between rest and fully lifted', () => {
+    for (let t = 0; t < 3_000; t += 37) {
+      for (let index = 0; index < PILL.bars; index += 1) {
+        const rise = rippleRise(t, index)
+        expect(rise).toBeGreaterThanOrEqual(0)
+        expect(rise).toBeLessThanOrEqual(1)
+      }
+    }
+  })
+
+  it('lifts only a few dots at a time', () => {
+    // A sharp crest: a ripple, not the whole row breathing together.
+    for (const t of [0, 250, 600, 900]) {
+      const lifted = Array.from({ length: PILL.bars }, (_, index) => rippleRise(t, index)).filter(
+        (rise) => rise > 0.5,
+      )
+      expect(lifted.length).toBeLessThanOrEqual(3)
+    }
+  })
+
+  it('travels left to right', () => {
+    // Find the crest's dot a moment apart: it must have moved right.
+    const crest = (t: number): number => {
+      const rises = Array.from({ length: PILL.bars }, (_, index) => rippleRise(t, index))
+      return rises.indexOf(Math.max(...rises))
+    }
+    const start = 1000 / PILL.rippleHz / 4 + 1_000 / PILL.rippleHz
+    expect(crest(start + 120)).toBeGreaterThan(crest(start))
   })
 })

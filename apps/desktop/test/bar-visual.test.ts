@@ -4,20 +4,22 @@ import { DICTATION_ERROR_LABEL, type DictationEvent } from '@murmur/shared'
 
 import {
   BAR,
-  BAR_BACKGROUND,
-  BAR_ERROR_BACKGROUND,
-  BAR_IDLE_BACKGROUND,
   BarPresenter,
   CLUSTER,
-  describeBar,
   describeCluster,
   describeNub,
+  describePill,
   errorWidth,
   flourishFor,
+  formatElapsed,
   holdMsFor,
   HOVER_ZONE,
   isBarVisible,
+  messageWidth,
   NUB,
+  PILL,
+  WARMUP,
+  warmupSequence,
 } from '../src/renderer/bar/visual'
 
 /**
@@ -36,116 +38,207 @@ const processing: DictationEvent = {
   stage: 'transcribing',
   command: false,
 }
+const polishing: DictationEvent = {
+  state: 'processing',
+  stage: 'polishing',
+  command: false,
+}
 const inserted: DictationEvent = { state: 'inserted', charCount: 27, method: 'paste' }
 const failed: DictationEvent = { state: 'error', code: 'no-speech', message: "Didn't catch that" }
 
-describe('describeBar', () => {
-  it('rests as a thin, translucent, outlined sliver', () => {
-    const visual = describeBar({ state: 'idle' })
-    expect(visual.width).toBe(BAR.idleWidth)
-    expect(visual.height).toBe(BAR.idleHeight)
-    expect(visual.shape).toBe('dots')
-    // The ring is the idle statement: translucent fill, bright outline —
-    // never the active capsule's near-solid black.
-    expect(visual.background).toBe(BAR_IDLE_BACKGROUND)
-    expect(visual.background).not.toBe(BAR_BACKGROUND)
+describe('describePill', () => {
+  it('rests as a small, still, black sliver', () => {
+    const visual = describePill({ state: 'idle' })
+    expect(visual.shape).toBe('rest')
+    expect(visual.width).toBe(PILL.restWidth)
+    expect(visual.height).toBe(PILL.restHeight)
+    expect(visual.lit).toBe(false)
+    expect(visual.tone).toBeNull()
+    expect(visual.label).toBe('')
   })
 
-  it('grows only when it has something to show', () => {
-    // The sliver is an indicator; every other state is showing the user
-    // something and gets the taller capsule.
-    expect(describeBar({ state: 'idle' }).height).toBe(BAR.idleHeight)
-    for (const event of [listening, processing, { state: 'inserting' } as const, inserted]) {
-      expect(describeBar(event).height).toBe(BAR.activeHeight)
+  it('draws the live spectrum, lit, while listening', () => {
+    const visual = describePill(listening)
+    expect(visual.shape).toBe('spectrum')
+    expect(visual.width).toBe(PILL.width)
+    expect(visual.height).toBe(PILL.height)
+    expect(visual.lit).toBe(true)
+    expect(visual.badge).toBeNull()
+    expect(visual.timer).toBe(false)
+  })
+
+  it('marks hands-free with the latch and a running timer', () => {
+    const visual = describePill({ ...listening, handsFree: true })
+    expect(visual.badge).toBe('handsFree')
+    expect(visual.timer).toBe(true)
+    expect(visual.ariaLabel).toContain('hands-free')
+  })
+
+  it('marks command mode with the pen, and says so', () => {
+    const visual = describePill({ ...listening, command: true })
+    expect(visual.badge).toBe('command')
+    expect(visual.ariaLabel).toContain('edit your selection')
+  })
+
+  it('lights up only while it can hear you', () => {
+    // The rim and bloom are the listening light, not decoration: the moment
+    // the key comes up they go out.
+    for (const event of [{ state: 'idle' } as const, processing, polishing, inserted, failed]) {
+      expect(describePill(event).lit).toBe(false)
     }
-    // The error pill is the one exception: it carries type, and 11 px type
-    // does not fit in a capsule sized for a waveform.
-    expect(describeBar(failed).height).toBe(BAR.messageHeight)
+    expect(describePill({ state: 'inserting' }).lit).toBe(false)
   })
 
-  it('expands with a waveform while listening', () => {
-    const visual = describeBar(listening)
-    expect(visual.width).toBe(BAR.activeWidth)
-    expect(visual.shape).toBe('waveform')
-    expect(visual.handsFree).toBe(false)
+  it('sits the bars down into a ripple while transcribing and inserting', () => {
+    expect(describePill(processing).shape).toBe('ripple')
+    expect(describePill({ state: 'inserting' }).shape).toBe('ripple')
   })
 
-  it('shows the hands-free indicator only in hands-free mode', () => {
-    expect(describeBar({ ...listening, handsFree: true }).handsFree).toBe(true)
-    expect(describeBar({ ...listening, handsFree: true }).ariaLabel).toContain('hands-free')
+  it('names polishing, so it can be told apart from transcribing', () => {
+    // The old pill drew the same hairline for both — the redesign's first
+    // complaint. Polishing is now a named step with its own glyph.
+    const visual = describePill(polishing)
+    expect(visual.shape).toBe('step')
+    expect(visual.label).toBe('Polishing')
+    expect(visual.glyph).toBe('sparkle')
+    expect(visual.ariaLabel).toContain('Polishing')
+    expect(describePill(processing).label).toBe('')
   })
 
-  it('collapses the bars into a shimmer while processing and inserting', () => {
-    expect(describeBar(processing).shape).toBe('shimmer')
-    expect(describeBar({ state: 'inserting' }).shape).toBe('shimmer')
+  it('names an edit as an edit, whichever stage it is in', () => {
+    for (const stage of ['transcribing', 'polishing'] as const) {
+      const visual = describePill({ state: 'processing', stage, command: true })
+      expect(visual.label).toBe('Editing')
+      expect(visual.glyph).toBe('pen')
+    }
   })
 
-  it('names the polishing stage for assistive technology', () => {
-    expect(
-      describeBar({ state: 'processing', stage: 'polishing', command: false }).ariaLabel,
-    ).toContain('Polishing')
-  })
-
-  it('pulses a check for an insertion', () => {
-    const visual = describeBar(inserted)
+  it('closes into a circle around the ✓, with a green wash', () => {
+    const visual = describePill(inserted)
     expect(visual.shape).toBe('check')
+    expect(visual.width).toBe(visual.height)
+    expect(visual.tone).toBe('success')
     expect(visual.ariaLabel).toBe('Inserted 27 characters')
   })
 
-  it('tints warm red and shows the short label on failure', () => {
-    const visual = describeBar(failed)
+  it('shows the short label on failure, and reads out the long one', () => {
+    const visual = describePill(failed)
     expect(visual.shape).toBe('message')
-    expect(visual.background).toBe(BAR_ERROR_BACKGROUND)
+    expect(visual.glyph).toBe('warning')
+    expect(visual.tone).toBe('error')
     expect(visual.label).toBe(DICTATION_ERROR_LABEL['no-speech'])
+    expect(visual.width).toBe(messageWidth(visual.label))
     // The long form is not lost — it is what assistive tech reads out.
     expect(visual.ariaLabel).toBe(failed.message)
   })
 
-  it('never widens the pill for a long message, whatever its source', () => {
+  it('never sizes an error to its message, whatever its source', () => {
     // Regression: the pill used to render `event.message`, so a failure that
-    // carried an instruction ("…Pick one in the Hub.") or an unbounded engine
-    // string grew the capsule until it truncated away the actionable half.
-    const wordy: DictationEvent = {
-      state: 'error',
-      code: 'stt-failed',
-      message: 'No speech-to-text model is ready. Pick one in the Hub.',
-    }
+    // carried an instruction or an unbounded engine string grew the capsule
+    // until it truncated away the actionable half.
     const unbounded: DictationEvent = {
       state: 'error',
       code: 'unknown',
       message: `sidecar refused the request: ${'x'.repeat(400)}`,
     }
-    expect(describeBar(wordy).width).toBe(BAR.errorMinWidth)
-    expect(describeBar(unbounded).width).toBe(BAR.errorMinWidth)
+    expect(describePill(unbounded).label).toBe(DICTATION_ERROR_LABEL.unknown)
+    expect(describePill(unbounded).width).toBeLessThanOrEqual(PILL.messageMaxWidth)
   })
 
-  it('keeps every error label short enough to leave the pill at its minimum', () => {
-    // The whole point of the code→label map: no failure can grow the capsule.
+  it('fits every error label in the window, with room for its glyph', () => {
     for (const label of Object.values(DICTATION_ERROR_LABEL)) {
-      expect(errorWidth(label)).toBe(BAR.errorMinWidth)
+      const width = messageWidth(label)
+      expect(width).toBeGreaterThanOrEqual(PILL.messageMinWidth)
+      expect(width).toBeLessThanOrEqual(PILL.messageMaxWidth)
+      expect(width).toBeLessThanOrEqual(BAR.maxWidth)
     }
   })
 
-  it('never exceeds the Bar window width, even for a long error', () => {
-    const long = { ...failed, message: 'x'.repeat(200) } satisfies DictationEvent
-    expect(describeBar(long).width).toBeLessThanOrEqual(BAR.maxWidth)
-    expect(describeBar(long).width).toBeLessThanOrEqual(360)
-  })
-
-  it('glows only in the states that earn it', () => {
-    expect(describeBar({ state: 'idle' }).glow).toBeNull()
-    expect(describeBar(processing).glow).toBeNull()
-    expect(describeBar({ state: 'inserting' }).glow).toBeNull()
-    expect(describeBar(listening).glow).toContain('rgba(129,140,248')
-    expect(describeBar(inserted).glow).toContain('rgba(110,231,168')
-    expect(describeBar(failed).glow).toContain('rgba(248,113,113')
+  it('grows the resting pill just enough to hold the recording light', () => {
+    const resting = describePill({ state: 'idle' }, true)
+    expect(resting.recording).toBe(true)
+    expect(resting.width).toBe(PILL.restRecordingWidth)
+    expect(resting.height).toBe(PILL.restRecordingHeight)
+    // …and carries it through a dictation, at the working size.
+    expect(describePill(listening, true).recording).toBe(true)
+    expect(describePill(listening, true).width).toBe(PILL.width)
   })
 
   it('keeps the idle state silent for screen readers, and announces the rest', () => {
-    expect(describeBar({ state: 'idle' }).announce).toBe(false)
-    for (const event of [listening, processing, inserted, failed]) {
-      expect(describeBar(event).announce).toBe(true)
+    expect(describePill({ state: 'idle' }).announce).toBe(false)
+    for (const event of [listening, processing, polishing, inserted, failed]) {
+      expect(describePill(event).announce).toBe(true)
     }
+  })
+
+  it('says exactly what the shared state model says', () => {
+    // VoiceOver must not notice the redesign: the words come from the same
+    // place the corner orb's do.
+    for (const event of [
+      { state: 'idle' } as const,
+      listening,
+      processing,
+      polishing,
+      inserted,
+      failed,
+    ]) {
+      expect(describePill(event).ariaLabel).toBe(describeNub(event).ariaLabel)
+    }
+  })
+})
+
+describe('messageWidth', () => {
+  it('grows with the label, within bounds', () => {
+    expect(messageWidth('')).toBe(PILL.messageMinWidth)
+    expect(messageWidth('x'.repeat(500))).toBe(PILL.messageMaxWidth)
+    let previous = 0
+    for (let length = 0; length < 60; length += 1) {
+      const width = messageWidth('x'.repeat(length))
+      expect(width).toBeGreaterThanOrEqual(previous)
+      previous = width
+    }
+  })
+})
+
+describe('formatElapsed', () => {
+  it('reads like a clock', () => {
+    expect(formatElapsed(0)).toBe('0:00')
+    expect(formatElapsed(7_900)).toBe('0:07')
+    expect(formatElapsed(102_000)).toBe('1:42')
+    expect(formatElapsed(725_000)).toBe('12:05')
+  })
+
+  it('never goes negative', () => {
+    expect(formatElapsed(-50)).toBe('0:00')
+  })
+})
+
+describe('warmupSequence', () => {
+  it('rehearses every shape the pill can draw, and ends at rest', () => {
+    const shapes = new Set(warmupSequence().map(({ event }) => describePill(event).shape))
+    for (const shape of ['spectrum', 'ripple', 'step', 'check', 'message', 'rest'] as const) {
+      expect(shapes.has(shape)).toBe(true)
+    }
+    expect(warmupSequence().at(-1)?.event.state).toBe('idle')
+  })
+
+  it('rehearses both listening badges and the timer', () => {
+    const visuals = warmupSequence().map(({ event }) => describePill(event))
+    expect(visuals.some((visual) => visual.badge === 'handsFree' && visual.timer)).toBe(true)
+    expect(visuals.some((visual) => visual.badge === 'command')).toBe(true)
+  })
+
+  it('is invisible, and not so invisible that nothing is drawn', () => {
+    // Opacity 0 is skipped by the compositor — nothing rasterised, nothing
+    // compiled — which would make the rehearsal a no-op.
+    expect(WARMUP.opacity).toBeGreaterThan(0)
+    expect(WARMUP.opacity).toBeLessThanOrEqual(0.03)
+  })
+
+  it('finishes well inside the window main lends it', () => {
+    // WindowManager.beginBarWarmup times out at 4 s.
+    const total = WARMUP.delayMs + warmupSequence().reduce((sum, step) => sum + step.ms, 0)
+    expect(total).toBeLessThan(4_000)
   })
 })
 
@@ -239,72 +332,86 @@ describe('isBarVisible', () => {
 })
 
 describe('the spec numbers themselves', () => {
-  it('keeps the wave a slow swell rather than a signal', () => {
-    // Under about a second of period it stops reading as a swell and starts
-    // reading as a readout; more than a couple of crests is busy in 84 px.
-    expect(BAR.wavePeriodMs).toBeGreaterThanOrEqual(1_500)
-    expect(BAR.waveCycles).toBeLessThanOrEqual(2.5)
-    expect(BAR.waveLineWidth).toBeLessThanOrEqual(2)
-  })
-
-  it('morphs quickly but without a snap, and dismisses errors in ~2.5 s', () => {
-    // A range, not a number: the exact value is a design judgement, but a
-    // morph under ~120 ms reads as a jump and over ~250 ms as sluggish.
-    expect(BAR.morphMs).toBeGreaterThanOrEqual(120)
-    expect(BAR.morphMs).toBeLessThanOrEqual(250)
+  it('dismisses errors in ~2.5 s', () => {
     expect(BAR.errorHoldMs).toBe(2500)
   })
 
-  it('fits the wave inside the capsule with room at both ends', () => {
-    // Not merely "fits": a line reaching the capsule's rounded ends looks like
-    // a progress bar. Insist on real margin either side.
-    expect(BAR.activeWidth - BAR.waveWidth).toBeGreaterThanOrEqual(16)
-    // And clear of the rim, top and bottom.
-    expect(BAR.waveAmplitude * 2 + BAR.waveLineWidth).toBeLessThan(BAR.activeHeight)
+  it('morphs on a spring that settles in about half a second, with a soft overshoot', () => {
+    // Under ~0.3 s reads as a snap, over ~0.6 s as sluggish; a damping
+    // fraction under ~0.6 bounces, which drew the eye to the container
+    // rather than the voice in the last design.
+    expect(PILL.morph.response).toBeGreaterThanOrEqual(0.3)
+    expect(PILL.morph.response).toBeLessThanOrEqual(0.6)
+    expect(PILL.morph.damping).toBeGreaterThanOrEqual(0.6)
+    expect(PILL.morph.damping).toBeLessThan(1)
+    // The light only ever fades; it must never flash past its target.
+    expect(PILL.glow.damping).toBeGreaterThanOrEqual(1)
   })
 
   it('holds one size through the working states', () => {
-    // The pill used to be 104, 92 then 84 px across listening, transcribing
-    // and inserting, so a two-second dictation resized it three times before
-    // collapsing. It grows once and holds still; only the ✓ differs, because
-    // by then the work is done and shrinking is how it starts leaving.
-    const working = [listening, processing, { state: 'inserting' } as const]
-    const widths = new Set(working.map((event) => describeBar(event).width))
-    expect(widths).toEqual(new Set([BAR.activeWidth]))
-    expect(describeBar(inserted).width).toBeLessThan(BAR.activeWidth)
+    // Four widths per utterance read as fidgeting. It grows once, holds
+    // still, and collapses once; only the ✓ and an error differ.
+    const working = [
+      listening,
+      { ...listening, handsFree: true },
+      { ...listening, command: true },
+      processing,
+      polishing,
+      { state: 'inserting' } as const,
+    ]
+    const sizes = new Set(
+      working.map((event) => {
+        const visual = describePill(event)
+        return `${visual.width}x${visual.height}`
+      }),
+    )
+    expect(sizes).toEqual(new Set([`${PILL.width}x${PILL.height}`]))
   })
 
-  it('keeps the fallback bars inside the thinner capsule', () => {
-    // Reduce Motion and the corner orb still draw discrete bars.
-    expect(BAR.waveformMaxHeight).toBeLessThan(BAR.activeHeight)
+  it('fits the spectrum between the badge and the timer', () => {
+    // Badge: 11 px inset + 14 px glyph. Timer: 12 px inset + ~28 px of
+    // "0:00". The spectrum (shifted 6 px towards the badge while the timer
+    // shows, see bar.css) must clear both with a gap.
+    const span = PILL.bars * PILL.barWidth + (PILL.bars - 1) * PILL.barGap
+    const half = PILL.width / 2
+    expect(half - 6 - span / 2).toBeGreaterThan(11 + 14 + 4)
+    expect(half + 6 - span / 2).toBeGreaterThan(12 + 28 + 4)
+    expect(span).toBeLessThanOrEqual(PILL.canvasWidth)
   })
 
-  it('stays close to the resting sliver when it grows', () => {
-    // The redesign's whole point: speaking wakes the sliver, it does not
-    // replace it. A capsule more than ~2.5x its resting width, or more than
-    // double its height, stops reading as the same object.
-    expect(BAR.activeWidth).toBeLessThanOrEqual(BAR.idleWidth * 2)
-    expect(BAR.activeHeight).toBeLessThanOrEqual(BAR.idleHeight * 1.75)
+  it('keeps the tallest bar clear of the rim', () => {
+    expect(PILL.barMax).toBeLessThanOrEqual(PILL.height - 8)
+    expect(PILL.barMin).toBe(PILL.barWidth)
   })
 
-  it('keeps the active capsule the same glass as the resting one', () => {
-    // Both translucent: an opaque active fill was what made speaking look like
-    // a different widget arriving. Parsed rather than string-compared so the
-    // colours stay free to move.
-    const alpha = (colour: string): number => Number(/,\s*([\d.]+)\)$/.exec(colour)?.[1] ?? 1)
-    expect(alpha(BAR_BACKGROUND)).toBeLessThan(0.9)
-    expect(alpha(BAR_BACKGROUND)).toBeGreaterThan(alpha(BAR_IDLE_BACKGROUND))
+  it('keeps the ripple a ripple, not the spectrum again', () => {
+    // A crest lifts a dot to at most half the spectrum's height.
+    expect(PILL.barMin + PILL.rippleLift).toBeLessThanOrEqual(PILL.barMax / 2)
   })
 
-  it('gives the error pill room for its type', () => {
-    // It is the one state carrying text; cropping the message would defeat it.
-    expect(BAR.messageHeight).toBeGreaterThan(BAR.activeHeight)
+  it('stays an indicator at rest, and a modest one when it grows', () => {
+    expect(PILL.restWidth).toBeLessThanOrEqual(44)
+    expect(PILL.restHeight).toBeLessThanOrEqual(8)
+    // Smaller than the Dynamic Island it borrows from (~126 × 37).
+    expect(PILL.height).toBeLessThan(37)
   })
 
-  it('spreads the halo wider than the capsule it lights', () => {
-    // Narrower than its pill and it reads as a shadow rather than a light.
-    expect(BAR.haloSpreadX).toBeGreaterThan(0)
-    expect(BAR.haloHeight).toBeGreaterThan(BAR.activeHeight)
+  it('throws the bloom wider than the capsule, and keeps it inside the window', () => {
+    expect(PILL.bloomSpreadX).toBeGreaterThan(0)
+    // Below the capsule's centre the bloom reaches half its height; the
+    // floor plus half the capsule must cover that, or the window's edge cuts
+    // the light off in a line.
+    const reachBelowCentre = (PILL.height + PILL.bloomSpreadY) / 2
+    expect(PILL.floor + PILL.height / 2).toBeGreaterThanOrEqual(reachBelowCentre * 0.85)
+  })
+
+  it('turns the rim disc wide enough to cover the lit capsule', () => {
+    expect(PILL.rimDisc).toBeGreaterThanOrEqual(Math.hypot(PILL.width, PILL.height))
+  })
+
+  it('fits the ✓ circle and the working pill inside the hover row', () => {
+    expect(PILL.checkSize).toBeLessThanOrEqual(CLUSTER.chipSize)
+    expect(PILL.height).toBeLessThanOrEqual(CLUSTER.chipSize)
   })
 
   it('gives the cluster buttons a real click target', () => {
@@ -404,18 +511,16 @@ describe('describeCluster', () => {
 })
 
 describe('describeNub', () => {
-  it('is the pill in polar coordinates — same shapes, same colours, same words', () => {
+  it("speaks the pill's words and carries its labels", () => {
+    // Two drawings of one state machine: whatever the shapes, a user switching
+    // styles hears the same thing and reads the same error.
     for (const event of [{ state: 'idle' } as const, listening, processing, inserted, failed]) {
-      const pill = describeBar(event)
+      const pill = describePill(event)
       const orb = describeNub(event)
-      expect(orb.shape).toBe(pill.shape)
-      expect(orb.background).toBe(pill.background)
-      expect(orb.border).toBe(pill.border)
-      expect(orb.glow).toBe(pill.glow)
-      expect(orb.label).toBe(pill.label)
       expect(orb.ariaLabel).toBe(pill.ariaLabel)
       expect(orb.announce).toBe(pill.announce)
     }
+    expect(describeNub(failed).label).toBe(describePill(failed).label)
   })
 
   it('grows enough to read as listening, and not enough to be an event', () => {

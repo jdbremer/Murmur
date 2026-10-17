@@ -1,4 +1,4 @@
-import { BAR } from './visual'
+import { BAR, PILL } from './visual'
 
 /**
  * Turning a 30 Hz amplitude stream into a 60 fps waveform (PLAN §2.1).
@@ -10,7 +10,11 @@ import { BAR } from './visual'
  *    Attack is fast and decay is slow, which is how every VU meter since the
  *    1930s has behaved and the reason a waveform reads as "voice" rather than
  *    as "noise": a syllable should hit instantly and fall away.
- *  - {@link WaveformHistory} is the scrolling window of bars the canvas draws.
+ *  - {@link WaveformHistory} is the scrolling window of bars the corner orb
+ *    draws.
+ *
+ * Plus the pill's own two drawings, {@link spectrumHeight} and
+ * {@link rippleRise}.
  */
 
 /** Time constant for a rising level — a syllable must land immediately. */
@@ -147,59 +151,48 @@ export function barHeights(
 }
 
 /**
- * The pill's live wave — one continuous line that undulates with the voice.
+ * The pill's live spectrum — a row of rounded bars, tallest in the middle
+ * (PLAN §2.1 "Island").
  *
- * This replaced a row of discrete bars, which replaced a scrolling history.
- * Bars are the obvious way to draw a level meter and they were the wrong shape
- * for this pill: twelve hard-edged rectangles jittering in a 12 px capsule
- * read as *activity*, and the capsule at rest is a single hairline. A line
- * that bends is the same object moving, which is the whole design rule the
- * rest of the Bar already follows.
+ * One bar's height for one frame. `jitter` (0.5..1, refreshed by the renderer
+ * every ~100 ms per bar) is what makes the row read as a voice with texture
+ * rather than one number drawn eleven times; the bell (`1 − 0.6·d²`) keeps the
+ * shape a swell in the middle that tapers into the glass.
  *
- * Three properties earn their keep:
+ * **Silence is a still row of dots.** At `level` 0 every bar is exactly
+ * {@link PILL}`.barMin`, whatever the jitter says, so a pause in speech is
+ * perfectly motionless — nothing to catch the eye while you think.
  *
- *  - **Silence is a straight line.** At `level` 0 every offset is exactly 0,
- *    so a quiet moment is the resting sliver's own hairline, perfectly still.
- *    No easing, no drift, nothing to catch the eye.
- *  - **It fades into the glass.** A half-sine envelope pins both ends to the
- *    centreline, so the wave emerges from the capsule rather than being
- *    clipped by it.
- *  - **It travels slowly, and not too evenly.** The phase advances on a long
- *    period, and a quieter second harmonic rides on top at a different rate,
- *    so the crests never quite repeat. One sine alone reads as a test signal.
- *
- * Pure and clock-injected. Offsets are in pixels, centred on 0.
+ * Pure. Heights are in pixels.
  */
-export function waveOffsets(
+export function spectrumHeight(
   level: number,
-  elapsedMs: number,
-  samples: number = BAR.waveSamples,
-  options: { amplitude?: number; cycles?: number; periodMs?: number } = {},
-): number[] {
-  const amplitude = options.amplitude ?? BAR.waveAmplitude
-  const cycles = options.cycles ?? BAR.waveCycles
-  const periodMs = Math.max(1, options.periodMs ?? BAR.wavePeriodMs)
-  const count = Math.max(2, Math.floor(samples))
+  index: number,
+  count: number = PILL.bars,
+  jitter = 1,
+): number {
+  const half = Math.max(1, (count - 1) / 2)
+  const distance = Math.min(1, Math.abs(index - half) / half)
+  const bell = 1 - 0.6 * distance * distance
+  const drive = Math.pow(clamp01(level), 0.8) * bell * clamp01(jitter) * 1.3
+  return PILL.barMin + (PILL.barMax - PILL.barMin) * clamp01(drive)
+}
 
-  // Quiet speech should still bend the line; a raw level barely moves it.
-  const eased = Math.pow(clamp01(level), 0.7) * amplitude
-  const phase = (elapsedMs / periodMs) * Math.PI * 2
-
-  const out: number[] = []
-  for (let index = 0; index < count; index += 1) {
-    const t = index / (count - 1)
-    if (eased === 0) {
-      out.push(0)
-      continue
-    }
-    // Pinned to the centreline at both ends, fullest in the middle.
-    const envelope = Math.pow(Math.sin(Math.PI * t), 0.7)
-    const primary = Math.sin(Math.PI * 2 * cycles * t - phase)
-    // A second, faster, quieter crest drifting at its own rate.
-    const secondary = Math.sin(Math.PI * 2 * cycles * 1.9 * t - phase * 0.62)
-    out.push(eased * envelope * (primary * 0.78 + secondary * 0.22))
-  }
-  return out
+/**
+ * Transcribing: the spectrum's bars have settled into dots, and a ripple runs
+ * through them left to right (PLAN §2.1 "the light is continuous").
+ *
+ * The same objects as the spectrum, so listening → transcribing is the bars
+ * *sitting down* rather than one drawing swapped for another. The result is
+ * 0..1: how far the ripple is lifting this dot right now — the renderer turns
+ * it into both height and brightness. The peak is sharp (`sin⁶`), so at any
+ * moment only two or three dots are lit and the rest rest.
+ *
+ * Pure and clock-injected.
+ */
+export function rippleRise(elapsedMs: number, index: number): number {
+  const phase = (elapsedMs / 1000) * 2 * Math.PI * PILL.rippleHz - index * PILL.ripplePhase
+  return Math.pow(Math.max(0, Math.sin(phase)), 6)
 }
 
 /**
