@@ -15,10 +15,21 @@ same weights in Hugging Face `transformers` format — `model.safetensors` plus 
 `torch` alone. Same weights, same provenance, a fraction of the toolchain:
 
     python3.12 -m venv .venv-parakeet && source .venv-parakeet/bin/activate
-    pip install torch transformers onnx onnxruntime librosa
+    pip install torch transformers onnx onnx-ir onnxruntime librosa
     python3 scripts/models/export_parakeet.py \\
         --model nvidia/parakeet-tdt-0.6b-v3 \\
-        --out   build/parakeet-tdt-0.6b-v3-onnx
+        --out   build/parakeet-tdt-0.6b-v3-onnx --quantize
+
+Post-trained checkpoints that ship weights only — Moondream's Parakeet Ultra —
+borrow the feature extractor and tokenizer from the architecture's own repo,
+after the script checks the tokenizer files are identical:
+
+    python3 scripts/models/export_parakeet.py \\
+        --model moondream/parakeet-ultra --revision <sha> \\
+        --processor nvidia/parakeet-tdt-0.6b-v3 --processor-revision <sha> \\
+        --out build/parakeet-ultra-onnx --quantize
+
+Then run `check_parakeet.py` on the `-int8` directory before cataloguing it.
 
 ## What comes out
 
@@ -53,12 +64,31 @@ MEL_BINS = 128
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="nvidia/parakeet-tdt-0.6b-v3")
+    parser.add_argument(
+        "--revision",
+        default=None,
+        help="Commit of --model to export. Pin it: it is recorded in config.json "
+        "and is what the catalog entry's notes cite.",
+    )
+    parser.add_argument(
+        "--processor",
+        default=None,
+        help="Repo to take the feature extractor and tokenizer from, when --model "
+        "ships weights only. Post-trained checkpoints such as "
+        "moondream/parakeet-ultra carry no processor_config.json; their "
+        "tokenizer is checked against this one piece by piece before use.",
+    )
+    parser.add_argument("--processor-revision", default=None)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--opset", type=int, default=17)
     parser.add_argument(
         "--quantize",
-        action="store_true",
-        help="Also emit per-channel int8 graphs — what the catalog ships.",
+        nargs="?",
+        const="blockwise",
+        choices=("blockwise", "per-channel"),
+        help="Also emit int8 graphs. `blockwise` (the default) is what the catalog "
+        "ships from Parakeet Ultra on; `per-channel` reproduces the original v3 "
+        "release and is kept only for that — see the comment where it runs.",
     )
     return parser.parse_args()
 
@@ -74,10 +104,43 @@ def main() -> int:
         print(f"missing dependency: {error}. See scripts/models/export-parakeet.md.", file=sys.stderr)
         return 1
 
-    print(f"loading {args.model}")
-    config = AutoConfig.from_pretrained(args.model)
-    model = AutoModel.from_pretrained(args.model, dtype=torch.float32).eval()
-    processor = AutoProcessor.from_pretrained(args.model)
+    print(f"loading {args.model}" + (f" @ {args.revision}" if args.revision else ""))
+    config = AutoConfig.from_pretrained(args.model, revision=args.revision)
+    # `dtype=float32` is also an upcast: Parakeet Ultra stores its weight
+    # matrices in fp16 (norms and biases stay fp32), and fp16 -> fp32 is exact,
+    # so the graphs carry the published values and quantisation starts from them.
+    model, loading = AutoModel.from_pretrained(
+        args.model, revision=args.revision, dtype=torch.float32, output_loading_info=True
+    )
+    model = model.eval()
+
+    # A missing key is a randomly initialised layer: an export that runs and
+    # transcribes nonsense. An unexpected key is a tensor the architecture does
+    # not use — Ultra's voice-activity head, which sits beside the encoder and
+    # feeds nothing the transducer reads — so it is reported, not fatal.
+    if loading["missing_keys"] or loading.get("mismatched_keys"):
+        print(f"weights do not fit ParakeetForTDT: missing {loading['missing_keys']}, "
+              f"mismatched {loading.get('mismatched_keys')}", file=sys.stderr)
+        return 1
+    for key in sorted(loading["unexpected_keys"]):
+        print(f"  ignoring {key} (not part of the transducer)")
+
+    processor_repo = args.processor or args.model
+    processor_revision = args.processor_revision if args.processor else args.revision
+    processor = AutoProcessor.from_pretrained(processor_repo, revision=processor_revision)
+    if args.processor:
+        # Borrowing another repo's tokenizer is only sound if it is the same
+        # tokenizer. Compare the files, not the vocabulary size: a reordered
+        # vocabulary has the same size and decodes every token to the wrong word.
+        from huggingface_hub import hf_hub_download  # noqa: PLC0415
+
+        ours = json.loads(Path(hf_hub_download(args.model, "tokenizer.json", revision=args.revision)).read_text())
+        theirs = json.loads(Path(hf_hub_download(processor_repo, "tokenizer.json", revision=processor_revision)).read_text())
+        if ours != theirs:
+            print(f"{args.model}'s tokenizer.json differs from {processor_repo}'s; "
+                  "cannot borrow its processor.", file=sys.stderr)
+            return 1
+        print(f"  feature extractor and tokenizer from {processor_repo} (tokenizer.json identical)")
 
     hidden = model.encoder_projector.out_features
     layers = model.decoder.lstm.num_layers
@@ -187,6 +250,8 @@ def main() -> int:
     extractor = processor.feature_extractor
     meta = {
         "model": args.model,
+        **({"revision": args.revision} if args.revision else {}),
+        **({"processor": processor_repo} if args.processor else {}),
         "vocabSize": int(config.vocab_size),
         "blankTokenId": int(config.blank_token_id),
         "durations": list(config.durations),
@@ -224,24 +289,57 @@ def main() -> int:
         return 1
 
     if args.quantize:
-        # **Per-channel, and it is not optional.** Plain dynamic int8 loses
-        # words: measured against transformers on 10 utterances it scored 8/10
-        # exact, turning "Please add murmur" into "Plead murmur". Per-channel
-        # with reduced range scores 10/10 at the same 631 MB and the same 17x
-        # realtime, so the only thing default quantisation buys is errors.
-        from onnxruntime.quantization import QuantType, quantize_dynamic  # noqa: PLC0415
-
         quantised = args.out.parent / f"{args.out.name}-int8"
         quantised.mkdir(parents=True, exist_ok=True)
-        for name in ("encoder", "decoder", "joint"):
-            print(f"quantising {name}")
-            quantize_dynamic(
-                str(args.out / f"{name}.onnx"),
-                str(quantised / f"{name}.onnx"),
-                weight_type=QuantType.QInt8,
-                per_channel=True,
-                reduce_range=True,
+
+        if args.quantize == "blockwise":
+            # **Block-wise int8** (MatMulNBits, blocks of 32). Every MatMul
+            # weight gets a scale per 32 values instead of one per output
+            # channel, and with `accuracy_level=4` the activations are quantised
+            # per 32-value block at run time too — never squeezed through one
+            # range for the whole tensor, which is what the per-channel path
+            # below does wrong. Measured on 80 LibriSpeech test-other and Earnings-22 clips
+            # against transformers' fp32 generate(): fp32 ONNX 64/80 identical
+            # (6.16% WER), this 63/80 (6.24%), per-channel 20/80 (11.80%).
+            # The 1x1 convolutions and the LSTM stay fp32, which is most of why
+            # it is ~960 MB rather than ~630 MB. `accuracy_level=4` lets the
+            # kernel use int8 dot products: without it the same weights encode
+            # 10 s of audio in 1.18 s on the app's two threads rather than
+            # 0.48 s, for the same transcripts.
+            import onnx  # noqa: PLC0415
+            from onnxruntime.quantization.matmul_nbits_quantizer import (  # noqa: PLC0415
+                DefaultWeightOnlyQuantConfig,
+                MatMulNBitsQuantizer,
             )
+
+            for name in ("encoder", "decoder", "joint"):
+                print(f"quantising {name} (block-wise int8)")
+                config_q = DefaultWeightOnlyQuantConfig(
+                    block_size=32, is_symmetric=True, bits=8, accuracy_level=4
+                )
+                quantizer = MatMulNBitsQuantizer(onnx.load(str(args.out / f"{name}.onnx")), algo_config=config_q)
+                quantizer.process()
+                onnx.save_model(quantizer.model.model, str(quantised / f"{name}.onnx"), save_as_external_data=False)
+        else:
+            # **Per-channel dynamic int8: what the v3 release shipped, retired.**
+            # It beat plain dynamic int8 on ten synthesised sentences (10/10 vs
+            # 8/10, which turned "Please add murmur" into "Plead murmur"), and
+            # that was the whole test. On real speech it is the dominant error:
+            # dynamic quantisation pushes every activation through a single
+            # per-tensor uint8 range, and `reduce_range` leaves the weights 7
+            # bits. Against fp32 on the 80 clips above it is identical on 20,
+            # and LibriSpeech test-other goes from 3.35% to 8.99% WER.
+            from onnxruntime.quantization import QuantType, quantize_dynamic  # noqa: PLC0415
+
+            for name in ("encoder", "decoder", "joint"):
+                print(f"quantising {name} (per-channel dynamic int8)")
+                quantize_dynamic(
+                    str(args.out / f"{name}.onnx"),
+                    str(quantised / f"{name}.onnx"),
+                    weight_type=QuantType.QInt8,
+                    per_channel=True,
+                    reduce_range=True,
+                )
         for name in ("config.json", "vocab.json"):
             (quantised / name).write_bytes((args.out / name).read_bytes())
         print(f"quantised graphs in {quantised}")
