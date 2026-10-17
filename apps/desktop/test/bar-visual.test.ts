@@ -9,8 +9,6 @@ import {
   describeCluster,
   describeNub,
   describePill,
-  errorWidth,
-  flourishFor,
   formatElapsed,
   holdMsFor,
   HOVER_ZONE,
@@ -239,20 +237,6 @@ describe('warmupSequence', () => {
     // WindowManager.beginBarWarmup times out at 4 s.
     const total = WARMUP.delayMs + warmupSequence().reduce((sum, step) => sum + step.ms, 0)
     expect(total).toBeLessThan(4_000)
-  })
-})
-
-describe('errorWidth', () => {
-  it('sizes to the message within bounds', () => {
-    expect(errorWidth('')).toBe(BAR.errorMinWidth)
-    expect(errorWidth('Mic in use')).toBe(BAR.errorMinWidth)
-    expect(errorWidth('x'.repeat(60))).toBe(BAR.errorMaxWidth)
-  })
-
-  it('grows monotonically with the message', () => {
-    const short = errorWidth('Mic in use')
-    const medium = errorWidth('Secure field — Murmur cannot type here')
-    expect(medium).toBeGreaterThanOrEqual(short)
   })
 })
 
@@ -511,16 +495,42 @@ describe('describeCluster', () => {
 })
 
 describe('describeNub', () => {
-  it("speaks the pill's words and carries its labels", () => {
-    // Two drawings of one state machine: whatever the shapes, a user switching
-    // styles hears the same thing and reads the same error.
-    for (const event of [{ state: 'idle' } as const, listening, processing, inserted, failed]) {
+  const handsFree: DictationEvent = { ...listening, handsFree: true }
+  const command: DictationEvent = { ...listening, command: true }
+  const states = [
+    { state: 'idle' } as const,
+    listening,
+    handsFree,
+    command,
+    processing,
+    polishing,
+    { state: 'inserting' } as const,
+    inserted,
+    failed,
+  ]
+
+  it("speaks the pill's words and draws the pill's states", () => {
+    // Two drawings of one state machine: whatever the shape, a user switching
+    // styles hears the same thing, sees the same glyphs and the same light,
+    // and reads the same error.
+    for (const event of states) {
       const pill = describePill(event)
       const orb = describeNub(event)
       expect(orb.ariaLabel).toBe(pill.ariaLabel)
       expect(orb.announce).toBe(pill.announce)
+      expect(orb.shape).toBe(pill.shape)
+      expect(orb.lit).toBe(pill.lit)
+      expect(orb.tone).toBe(pill.tone)
+      expect(orb.badge).toBe(pill.badge)
+      expect(orb.glyph).toBe(pill.glyph)
+      expect(orb.label).toBe(pill.label)
     }
-    expect(describeNub(failed).label).toBe(describePill(failed).label)
+  })
+
+  it('is lit only while it can hear you', () => {
+    for (const event of states) {
+      expect(describeNub(event).lit).toBe(event.state === 'listening')
+    }
   })
 
   it('grows enough to read as listening, and not enough to be an event', () => {
@@ -540,8 +550,7 @@ describe('describeNub', () => {
     // The disc is entered once and left once. Sizing each state separately —
     // as the pill does, because it has a width to spend — made the corner of
     // the screen breathe in and out four times per utterance.
-    const active = [listening, processing, { state: 'inserting' } as const, inserted, failed]
-    for (const event of active) {
+    for (const event of states.filter((event) => event.state !== 'idle')) {
       expect(describeNub(event).radius).toBe(NUB.activeRadius)
       expect(describeNub(event, true).radius).toBe(NUB.activeRadius + NUB.hoverGrowth)
     }
@@ -551,7 +560,7 @@ describe('describeNub', () => {
   it('never grows past the window it is drawn in', () => {
     // The window is 320 × 300 (main/windows/bar-layout.ts) and the orb grows
     // out of a corner of it, so a radius near either dimension would clip.
-    for (const event of [{ state: 'idle' } as const, listening, processing, inserted, failed]) {
+    for (const event of states) {
       for (const hovered of [false, true]) {
         expect(describeNub(event, hovered).radius).toBeLessThanOrEqual(NUB.maxRadius)
       }
@@ -564,48 +573,58 @@ describe('describeNub', () => {
     expect(describeNub(listening, true).shape).toBe(describeNub(listening).shape)
   })
 
-  it('keeps the fan hidden until the orb is big enough to reveal it', () => {
-    // The canvas is fixed-size and clipped by the disc, so the idle orb must be
-    // smaller than the fan's inner radius or the rays peek out while nothing is
-    // happening — and larger than the idle dots, or there is nothing to see.
-    expect(NUB.idleRadius).toBeLessThan(NUB.fanRadius)
-    expect(NUB.idleRadius).toBeGreaterThan(NUB.idleDotRadius + 2)
-    // …and the active orb must clear the longest ray, or the fan is cropped.
-    expect(NUB.activeRadius).toBeGreaterThan(NUB.fanRadius + NUB.rayMaxLength)
+  it('keeps the rays hidden at rest and whole while listening', () => {
+    // The canvas is fixed-size and clipped by the disc. A silent ray is a dot
+    // whose inner edge must lie outside the idle sliver, or dots peek out of
+    // the resting orb…
+    expect(NUB.idleRadius).toBeLessThan(NUB.fanRadius - NUB.rayWidth / 2)
+    // …and the longest ray, cap and all, must clear the lit rim (1.25 px) and
+    // a breath of black inside it, or the spectrum is cropped by its own light.
+    expect(NUB.fanRadius + NUB.rayMaxLength + NUB.rayWidth / 2).toBeLessThanOrEqual(
+      NUB.activeRadius - 2.5,
+    )
     // The canvas has to cover the largest disc it is ever clipped by.
     expect(NUB.canvas).toBeGreaterThanOrEqual(NUB.activeRadius + NUB.hoverGrowth)
   })
 
-  it('keeps the corner state lights inside the smallest disc they can appear on', () => {
-    // The dots sit 4 px and 11 px from the corner (Nub.tsx) and are 5 px across.
-    // An idle orb is the smallest they ever have to fit inside.
-    const furthest = Math.hypot(11 + 5, 4 + 5)
-    expect(furthest).toBeLessThan(NUB.idleRadius)
+  it('fits each light and glyph inside the smallest disc it can appear on', () => {
+    // Positions are measured from the screen corner (Nub.tsx); a box fits when
+    // its far corner does.
+    const reach = (box: { x: number; y: number; size: number }): number =>
+      Math.hypot(box.x + box.size, box.y + box.size)
+    // The recording light is forced on at rest, so it must fit the idle sliver.
+    expect(reach(NUB.recordingLight)).toBeLessThan(NUB.idleRadius)
+    // The badge only shows while listening, inside the fan: it must stop short
+    // of where the rays' dots begin.
+    expect(reach(NUB.badge)).toBeLessThan(NUB.fanRadius - NUB.rayWidth / 2)
+    // The ✓ is the largest mark (17 px, centred on the 14 px box) and only
+    // shows on the active disc, inside its rim.
+    const check = { x: NUB.mark.inset - 1.5, y: NUB.mark.inset - 1.5, size: 17 }
+    expect(reach(check)).toBeLessThan(NUB.activeRadius - 1.25)
+  })
+
+  it('keeps the recording light and the badge out of each other’s way', () => {
+    // A hands-free dictation during a recorded meeting shows both.
+    const { badge, recordingLight: light } = NUB
+    const apart =
+      light.x + light.size <= badge.x ||
+      badge.x + badge.size <= light.x ||
+      light.y + light.size <= badge.y ||
+      badge.y + badge.size <= light.y
+    expect(apart).toBe(true)
+  })
+
+  it('lights the whole arc from its turning disc, even hovered', () => {
+    // The rim's conic is centred off the corner (NUB.rimCentre); it has to
+    // reach the far ends of the arc or the light would show a hard edge.
+    const radius = NUB.activeRadius + NUB.hoverGrowth
+    const farthest = Math.hypot(radius - NUB.rimCentre, NUB.rimCentre)
+    expect(farthest).toBeLessThan(NUB.rimDisc / 2)
   })
 
   it('carries the meeting-recording light, exactly as the pill does', () => {
     expect(describeNub(listening, false, true).recording).toBe(true)
     expect(describeNub(listening).recording).toBe(false)
-  })
-})
-
-describe('flourishFor', () => {
-  it('rings once on the way into listening and once on the way out', () => {
-    expect(flourishFor('idle', 'listening')).toBe('start')
-    expect(flourishFor('listening', 'processing')).toBe('stop')
-    expect(flourishFor('listening', 'idle')).toBe('stop')
-  })
-
-  it('stays silent for every transition the user already has a signal for', () => {
-    expect(flourishFor('processing', 'inserting')).toBeNull()
-    expect(flourishFor('inserting', 'inserted')).toBeNull()
-    expect(flourishFor('inserted', 'idle')).toBeNull()
-    expect(flourishFor('processing', 'error')).toBeNull()
-  })
-
-  it('does not re-ring while listening carries on', () => {
-    // `listening` re-fires with every level update; a ring per frame would be
-    // a strobe rather than a flourish.
-    expect(flourishFor('listening', 'listening')).toBeNull()
+    expect(describeNub({ state: 'idle' }, false, true).recording).toBe(true)
   })
 })

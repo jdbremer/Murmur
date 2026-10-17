@@ -156,7 +156,7 @@ export function Capsule({
   )
 }
 
-type GlyphKind = 'lock' | 'pen' | 'sparkle' | 'warning'
+export type GlyphKind = 'lock' | 'pen' | 'sparkle' | 'warning'
 
 const GLYPH_PATHS: Record<GlyphKind, React.ReactNode> = {
   // Latched: the key is up and the mic stays open.
@@ -187,7 +187,8 @@ const GLYPH_PATHS: Record<GlyphKind, React.ReactNode> = {
   ),
 }
 
-function Glyph({
+/** One of the pill's glyphs, shared with the corner orb. */
+export function Glyph({
   kind,
   on,
   colour,
@@ -238,10 +239,10 @@ interface BarState {
  * once and then cost nothing: nothing about them changes at rest, so nothing
  * is redrawn.
  */
-const DORMANT_OPACITY = 0.002
+export const DORMANT_OPACITY = 0.002
 
 /** How long the light keeps turning after it goes out — its fade, plus a beat. */
-const LIGHT_LINGER_MS = 450
+export const LIGHT_LINGER_MS = 450
 
 /**
  * Everything that moves, moved imperatively. One instance per mounted pill.
