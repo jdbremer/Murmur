@@ -18,7 +18,7 @@
 export const STATUS_DOTS = {
   /** Latched hands-free dictation (PLAN §2.1). */
   handsFree: {
-    title: 'Hands-free — tap your key again or press Esc to stop',
+    title: 'Hands-free — tap your key to finish, Esc to discard',
     colour: '#6ee7a8',
     glow: 'rgba(110,231,168,0.8)',
     pulse: true,

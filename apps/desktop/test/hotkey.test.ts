@@ -6,22 +6,19 @@ import { HOTKEY } from '../src/main/config'
 import { HotkeyBridge, type HotkeyIntents } from '../src/main/dictation/hotkey'
 
 /**
- * The hotkey bridge (PLAN §2.1, §4) — the timing rules and, above all, the
- * physical-state watchdog.
+ * The hotkey bridge (PLAN §2.1, §4) — the gesture table, the timing rules and
+ * the physical-state watchdog.
+ *
+ * The gesture tests walk the table in hotkey.ts's header cell by cell. They
+ * drive a small stand-in for the orchestrator rather than counting calls,
+ * because the bridge's answers depend on what the dictation is doing: "is
+ * hands-free latched?" decides whether a press stops or starts.
  *
  * The watchdog exists because of a field bug: on long dictations the release
  * edge sometimes never arrived (a tap disabled for slowness, another app's
  * active tap in the chain), and a hold that never ends is a dictation that
  * never stops. These tests replay that exact failure.
  */
-
-interface Recorded {
-  begins: number
-  ends: number
-  /** Ends the bridge flagged as possibly the opening half of a double-tap. */
-  endsFromTap: number
-  toggles: number
-}
 
 function config(overrides: Partial<HotkeyConfig> = {}): HotkeyConfig {
   return {
@@ -33,9 +30,20 @@ function config(overrides: Partial<HotkeyConfig> = {}): HotkeyConfig {
   }
 }
 
+/**
+ * Just enough of the orchestrator to answer the bridge's questions: `end()` is
+ * ignored while hands-free (the orchestrator's own rule), and finishing is
+ * instant.
+ */
+interface Dictation {
+  listening: boolean
+  handsFree: boolean
+  /** Every intent, in order: `begin`, `end`, `end(tap)`, `latch`, `stop`. */
+  log: string[]
+}
+
 let physicallyDown: { current: boolean }
-let handsFree: { current: boolean }
-let recorded: Recorded
+let dictation: Dictation
 let bridge: HotkeyBridge
 
 function makeNative(): MurmurNative {
@@ -70,17 +78,26 @@ function makeBridge(
 ): HotkeyBridge {
   const intents: HotkeyIntents = {
     begin: () => {
-      recorded.begins += 1
+      dictation.log.push('begin')
+      dictation.listening = true
     },
     end: (options) => {
-      recorded.ends += 1
-      recorded.endsFromTap += options?.fromTap === true ? 1 : 0
+      dictation.log.push(options?.fromTap === true ? 'end(tap)' : 'end')
+      if (!dictation.handsFree) dictation.listening = false
     },
-    toggleHandsFree: () => {
-      recorded.toggles += 1
-      handsFree.current = !handsFree.current
+    startHandsFree: () => {
+      dictation.log.push('latch')
+      dictation.listening = true
+      dictation.handsFree = true
     },
-    isHandsFree: () => handsFree.current,
+    stopHandsFree: () => {
+      dictation.log.push('stop')
+      if (!dictation.handsFree) return
+      dictation.handsFree = false
+      dictation.listening = false
+    },
+    isHandsFree: () => dictation.handsFree,
+    isListening: () => dictation.listening,
   }
   const silentLog = {
     debug() {},
@@ -100,11 +117,15 @@ function makeBridge(
   return built
 }
 
+function restart(hotkeyConfig: HotkeyConfig): void {
+  bridge.stop()
+  bridge = makeBridge(hotkeyConfig)
+}
+
 beforeEach(() => {
   vi.useFakeTimers()
   physicallyDown = { current: false }
-  handsFree = { current: false }
-  recorded = { begins: 0, ends: 0, endsFromTap: 0, toggles: 0 }
+  dictation = { listening: false, handsFree: false, log: [] }
   bridge = makeBridge()
 })
 
@@ -113,29 +134,306 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+/** One raw edge, HID state untouched — the watchdog tests set that themselves. */
 function press(type: 'down' | 'up' | 'doubleTap', synthetic = false): void {
   bridge.handle({ type, timestamp: Date.now(), ...(synthetic ? { synthetic: true } : {}) })
 }
 
-describe('hold activation', () => {
-  it('down begins, up ends', () => {
-    physicallyDown.current = true
-    press('down')
-    expect(recorded.begins).toBe(1)
+/** One physical edge: the HID state agrees with it, so the watchdog is live. */
+function key(type: 'down' | 'up' | 'doubleTap'): void {
+  physicallyDown.current = type !== 'up'
+  press(type)
+}
 
-    vi.advanceTimersByTime(600)
-    physicallyDown.current = false
-    press('up')
-    expect(recorded.ends).toBe(1)
+function count(intent: string): number {
+  return dictation.log.filter((entry) => entry === intent).length
+}
+
+/** A quick tap: down, `ms` later up. */
+function tap(ms = 80): void {
+  key('down')
+  vi.advanceTimersByTime(ms)
+  key('up')
+}
+
+/** A double-tap as the macOS tap reports it: the second down arrives as `doubleTap`. */
+function nativeDoubleTap(): void {
+  tap()
+  vi.advanceTimersByTime(120)
+  key('doubleTap')
+  vi.advanceTimersByTime(80)
+  key('up')
+}
+
+/** A double-tap from a build whose tap reports only down/up. */
+function plainDoubleTap(): void {
+  tap()
+  vi.advanceTimersByTime(120)
+  tap()
+}
+
+/** Latch hands-free from idle, then let the gesture's windows pass. */
+function latch(): void {
+  nativeDoubleTap()
+  vi.advanceTimersByTime(2_000)
+  dictation.log.length = 0
+}
+
+describe('gesture table — idle', () => {
+  it('hold: down begins, up ends, and the end is not flagged as a tap', () => {
+    key('down')
+    expect(dictation.log).toEqual(['begin'])
+    vi.advanceTimersByTime(1_500)
+    key('up')
+    expect(dictation.log).toEqual(['begin', 'end'])
   })
 
   it('ignores a repeated down while already held', () => {
-    physicallyDown.current = true
-    press('down')
+    key('down')
     vi.advanceTimersByTime(50)
-    press('down') // auto-repeat / delivery noise
-    expect(recorded.begins).toBe(1)
-    expect(recorded.toggles).toBe(0)
+    key('down') // auto-repeat / delivery noise
+    expect(dictation.log).toEqual(['begin'])
+  })
+
+  it('lone tap: the session stays open until a second tap can no longer come, then ends quietly', () => {
+    tap()
+    expect(dictation.log).toEqual(['begin'])
+    expect(dictation.listening).toBe(true)
+
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs - 1)
+    expect(dictation.log).toEqual(['begin'])
+
+    vi.advanceTimersByTime(1)
+    expect(dictation.log).toEqual(['begin', 'end(tap)'])
+    expect(dictation.listening).toBe(false)
+  })
+
+  it('double-tap (native): latches the session the first tap opened — no end in between', () => {
+    // The root cause of "double-tap doesn't always stay on": the first tap
+    // used to end its session at once, and the second tap raced that finish.
+    nativeDoubleTap()
+    expect(dictation.log).toEqual(['begin', 'latch'])
+
+    // Nothing left over may end it: not the trailing up, not the settle timer,
+    // not the watchdog.
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs + HOTKEY.physicalPollMs * 10)
+    expect(dictation.log).toEqual(['begin', 'latch'])
+    expect(dictation.handsFree).toBe(true)
+  })
+
+  it('double-tap (down/up-only builds): the bridge spots it itself, with the same result', () => {
+    plainDoubleTap()
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs * 2)
+    expect(dictation.log).toEqual(['begin', 'latch'])
+    expect(dictation.handsFree).toBe(true)
+  })
+
+  it('double-tap whose second press is a hold still latches, and its release does not stop it', () => {
+    tap()
+    vi.advanceTimersByTime(120)
+    key('doubleTap')
+    vi.advanceTimersByTime(3_000) // talking with the key down
+    key('up')
+    expect(dictation.log).toEqual(['begin', 'latch'])
+    expect(dictation.handsFree).toBe(true)
+  })
+
+  it('a long hold followed by a quick new press is two dictations, not a double-tap', () => {
+    // The field bug: dictate (long hold), release, immediately press again.
+    key('down')
+    vi.advanceTimersByTime(HOTKEY.tapMaxMs + 40) // longer than a tap
+    key('up')
+    vi.advanceTimersByTime(HOTKEY.doubleTapMs - 60) // inside the double-tap window
+    key('down')
+    expect(dictation.log).toEqual(['begin', 'end', 'begin'])
+  })
+
+  it('a tap, then a press too late to be a double-tap, carries on the open session as a hold', () => {
+    tap(80)
+    vi.advanceTimersByTime(HOTKEY.doubleTapMs) // second down lands past the window…
+    key('down') // …but before the tap's session has settled
+    expect(dictation.log).toEqual(['begin']) // not refused as a begin() while busy
+    vi.advanceTimersByTime(1_500)
+    key('up')
+    expect(dictation.log).toEqual(['begin', 'end'])
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs * 2)
+    expect(dictation.log).toEqual(['begin', 'end'])
+  })
+
+  it('a tap, then a press after it has settled, are two separate sessions', () => {
+    tap()
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs + 200)
+    key('down')
+    expect(dictation.log).toEqual(['begin', 'end(tap)', 'begin'])
+  })
+
+  it('double-tap switched off: a tap ends at once and unflagged — an empty one is a real miss', () => {
+    restart(config({ doubleTapHandsFree: false }))
+    tap(50)
+    expect(dictation.log).toEqual(['begin', 'end'])
+  })
+
+  it('double-tap switched off: tap-then-tap is two ordinary presses, and a stray doubleTap edge means nothing', () => {
+    restart(config({ doubleTapHandsFree: false }))
+    key('doubleTap')
+    key('up')
+    expect(dictation.log).toEqual([])
+    plainDoubleTap()
+    expect(dictation.log).toEqual(['begin', 'end', 'begin', 'end'])
+    expect(dictation.handsFree).toBe(false)
+  })
+
+  it('a press shorter than the minimum hold still ends — the orchestrator reports "no speech"', () => {
+    restart(config({ doubleTapHandsFree: false }))
+    tap(HOTKEY.minHoldMs / 4)
+    expect(dictation.log).toEqual(['begin', 'end'])
+  })
+})
+
+describe('gesture table — hands-free', () => {
+  beforeEach(latch)
+
+  it('a quick tap stops and inserts, on the down edge', () => {
+    key('down')
+    expect(dictation.log).toEqual(['stop'])
+    expect(dictation.handsFree).toBe(false)
+    vi.advanceTimersByTime(80)
+    key('up')
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs * 2)
+    expect(dictation.log).toEqual(['stop'])
+  })
+
+  it('a slow tap — too long for a tap, too short to mean anything — still stops', () => {
+    // Used to fall between the two: not a tap, so it did not exit hands-free,
+    // and hands-free ignores end(), so the press did nothing at all.
+    key('down')
+    vi.advanceTimersByTime(HOTKEY.tapMaxMs + 150)
+    key('up')
+    expect(dictation.log).toEqual(['stop'])
+  })
+
+  it('a hold stops on the way down and starts nothing on the way up', () => {
+    key('down')
+    vi.advanceTimersByTime(3_000)
+    key('up')
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs * 2)
+    expect(dictation.log).toEqual(['stop'])
+    expect(dictation.listening).toBe(false)
+  })
+
+  it('double-tap (native) stops once; the second tap neither re-latches nor starts a session', () => {
+    nativeDoubleTap()
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs * 2)
+    expect(dictation.log).toEqual(['stop'])
+    expect(dictation.listening).toBe(false)
+  })
+
+  it('double-tap (down/up-only builds) stops once too', () => {
+    plainDoubleTap()
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs * 2)
+    expect(dictation.log).toEqual(['stop'])
+    expect(dictation.listening).toBe(false)
+  })
+
+  it('a press after the stop has had its window is an ordinary new dictation', () => {
+    tap()
+    vi.advanceTimersByTime(HOTKEY.doubleTapMs + 50)
+    key('down')
+    expect(dictation.log).toEqual(['stop', 'begin'])
+  })
+
+  it('a session latched without the key (the pill’s Dictate button) is stopped by a tap', () => {
+    bridge.stop()
+    dictation = { listening: true, handsFree: true, log: [] }
+    bridge = makeBridge()
+    tap()
+    expect(dictation.log).toEqual(['stop'])
+  })
+
+  it('a session ended elsewhere (Esc, the length cap) leaves the key ready for push-to-talk', () => {
+    dictation.handsFree = false
+    dictation.listening = false
+    bridge.releaseLatch() // the orchestrator's cancel path
+    key('down')
+    vi.advanceTimersByTime(1_000)
+    key('up')
+    expect(dictation.log).toEqual(['begin', 'end'])
+  })
+})
+
+describe('gesture table — the double-tap gesture itself', () => {
+  it('a third quick tap after latching is absorbed, not read as "stop"', () => {
+    nativeDoubleTap()
+    vi.advanceTimersByTime(40)
+    key('doubleTap') // native: the latching press was a tap, inside 350 ms
+    key('up')
+    expect(dictation.log).toEqual(['begin', 'latch'])
+    expect(dictation.handsFree).toBe(true)
+  })
+
+  it('Esc while the tap settles cancels; the settle timer then has nothing to end', () => {
+    tap()
+    // Esc → orchestrator.cancel() → releaseHotkeyLatch → bridge.releaseLatch()
+    dictation.listening = false
+    bridge.releaseLatch()
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs * 2)
+    expect(dictation.log).toEqual(['begin'])
+  })
+
+  it('a synthetic doubleTap (Developer card, agent CLI) latches without wedging the next press', () => {
+    press('doubleTap', true) // no up follows a synthetic doubleTap
+    expect(dictation.log).toEqual(['latch'])
+    vi.advanceTimersByTime(1_000)
+    press('down', true)
+    expect(dictation.log).toEqual(['latch', 'stop'])
+  })
+})
+
+describe('gesture table — toggle activation', () => {
+  beforeEach(() => restart(config({ activation: 'toggle' })))
+
+  it('a press starts, ups are ignored, the next press stops', () => {
+    tap()
+    expect(dictation.log).toEqual(['begin'])
+    vi.advanceTimersByTime(2_000)
+    tap()
+    expect(dictation.log).toEqual(['begin', 'end'])
+  })
+
+  it('a double-tap means "on" — the second press does not switch straight back off', () => {
+    nativeDoubleTap()
+    vi.advanceTimersByTime(2_000)
+    expect(dictation.log).toEqual(['begin'])
+    expect(dictation.listening).toBe(true)
+    expect(dictation.handsFree).toBe(false) // never stranded in a hands-free end() ignores
+    tap()
+    expect(dictation.log).toEqual(['begin', 'end'])
+  })
+
+  it('a double-tap while on stops once', () => {
+    tap()
+    vi.advanceTimersByTime(2_000)
+    plainDoubleTap()
+    vi.advanceTimersByTime(2_000)
+    expect(dictation.log).toEqual(['begin', 'end'])
+    expect(dictation.listening).toBe(false)
+  })
+
+  it('a session that ended on its own (error, length cap) does not need an extra press to restart', () => {
+    // The old bridge tracked on/off itself, so after an error its next press
+    // was a stop with nothing to stop.
+    tap()
+    dictation.listening = false
+    vi.advanceTimersByTime(2_000)
+    tap()
+    expect(dictation.log).toEqual(['begin', 'begin'])
+  })
+
+  it('a press while hands-free (the pill’s Dictate button) stops hands-free', () => {
+    dictation.listening = true
+    dictation.handsFree = true
+    tap()
+    expect(dictation.log).toEqual(['stop'])
   })
 })
 
@@ -149,7 +447,7 @@ describe('releaseLatch', () => {
   it('forgets the in-progress press, so the next down still begins', () => {
     physicallyDown.current = true
     press('down')
-    expect(recorded.begins).toBe(1)
+    expect(count('begin')).toBe(1)
 
     // Mid-hold failure: orchestrator cancels and clears the latch. The
     // trailing physical `up` never arrives (it was swallowed or lost).
@@ -159,7 +457,7 @@ describe('releaseLatch', () => {
     vi.advanceTimersByTime(50)
     physicallyDown.current = true
     press('down')
-    expect(recorded.begins).toBe(2)
+    expect(count('begin')).toBe(2)
   })
 
   it('tells the native layer too', () => {
@@ -192,7 +490,7 @@ describe('the physical-state watchdog', () => {
   it('reconciles a lost release: the HID says up, so the utterance ends', () => {
     physicallyDown.current = true
     press('down')
-    expect(recorded.begins).toBe(1)
+    expect(count('begin')).toBe(1)
 
     // The user talks for a while, releases — and the up edge is lost.
     vi.advanceTimersByTime(5_000)
@@ -200,11 +498,11 @@ describe('the physical-state watchdog', () => {
 
     // Two consecutive misses (one can race the release edge), then reconcile.
     vi.advanceTimersByTime(HOTKEY.physicalPollMs * 2 + 10)
-    expect(recorded.ends).toBe(1)
+    expect(count('end')).toBe(1)
 
-    // The eventually-delivered real up (if any) is a harmless no-op shape:
+    // The eventually-delivered real up (if any) has no press left to end.
     press('up')
-    expect(recorded.ends).toBe(2) // orchestrator.end() while idle is a no-op
+    expect(count('end')).toBe(1)
   })
 
   it('disables itself when the HID disagrees at arm time — the stale-binary tell', () => {
@@ -215,138 +513,36 @@ describe('the physical-state watchdog', () => {
     physicallyDown.current = false
     press('down') // real (non-synthetic) edge, HID says "not held"
     vi.advanceTimersByTime(HOTKEY.physicalPollMs * 20)
-    expect(recorded.ends).toBe(0)
+    expect(count('end')).toBe(0)
     press('up')
-    expect(recorded.ends).toBe(1)
+    expect(count('end')).toBe(1)
   })
 
   it('does not fire while the key is genuinely held', () => {
     physicallyDown.current = true
     press('down')
     vi.advanceTimersByTime(HOTKEY.physicalPollMs * 40) // a 10 s hold
-    expect(recorded.ends).toBe(0)
+    expect(count('end')).toBe(0)
   })
 
   it('never arms for synthetic edges — simulate and SIGUSR2 have no key down', () => {
     physicallyDown.current = false // nobody is touching the keyboard
     press('down', true)
     vi.advanceTimersByTime(HOTKEY.physicalPollMs * 10)
-    expect(recorded.ends).toBe(0) // a watchdog here would have killed the run
+    expect(count('end')).toBe(0) // a watchdog here would have killed the run
     press('up', true)
-    expect(recorded.ends).toBe(1)
+    expect(count('end')).toBe(1)
   })
 
-  it('stands down when a double-tap latches hands-free', () => {
-    physicallyDown.current = true
-    press('doubleTap')
-    expect(handsFree.current).toBe(true)
-    physicallyDown.current = false
+  it('reconciling the lost release of a latching press does not stop hands-free', () => {
+    tap()
+    vi.advanceTimersByTime(120)
+    key('doubleTap')
+    expect(dictation.handsFree).toBe(true)
+    physicallyDown.current = false // released, but the up edge is lost
     vi.advanceTimersByTime(HOTKEY.physicalPollMs * 10)
-    // Hands-free survives the release by design; no reconciliation may end it.
-    expect(recorded.ends).toBe(0)
-  })
-})
-
-describe('a tap that might open a double-tap', () => {
-  it('flags the end, so an empty first tap stays quiet', () => {
-    // The native tap reports the *second* press as `doubleTap`, not as another
-    // `down`, so there is nothing pending here to wait for — the utterance has
-    // to end now. Flagging it is what lets the orchestrator swallow the
-    // "Didn't catch that" an empty first tap would otherwise flash a fraction
-    // of a second before hands-free latches.
-    press('down')
-    vi.advanceTimersByTime(50)
-    press('up')
-
-    expect(recorded.ends).toBe(1)
-    expect(recorded.endsFromTap).toBe(1)
-  })
-
-  it('does not flag a real hold, whose empty result is worth reporting', () => {
-    press('down')
-    vi.advanceTimersByTime(2_000)
-    press('up')
-
-    expect(recorded.ends).toBe(1)
-    expect(recorded.endsFromTap).toBe(0)
-  })
-
-  it('does not flag a tap when double-tap-to-latch is switched off', () => {
-    // With the gesture disabled a tap is unambiguous, so an empty one is a
-    // genuine miss and the user should be told about it.
-    bridge.stop()
-    bridge = makeBridge(config({ doubleTapHandsFree: false }))
-
-    press('down')
-    vi.advanceTimersByTime(50)
-    press('up')
-
-    expect(recorded.ends).toBe(1)
-    expect(recorded.endsFromTap).toBe(0)
-  })
-})
-
-describe('double-tap', () => {
-  it('latches on tap-then-tap and swallows the trailing up', () => {
-    physicallyDown.current = true
-    press('down')
-    vi.advanceTimersByTime(100)
-    press('up') // a 100 ms tap
-    vi.advanceTimersByTime(100)
-    press('down') // second tap, 200 ms after the first down
-    expect(recorded.toggles).toBe(1)
-    expect(handsFree.current).toBe(true)
-
-    press('up')
-    // Still exactly the one end() from the first tap: the latch's own trailing
-    // up must not add another.
-    expect(recorded.ends).toBe(1)
-  })
-
-  it('does NOT latch when a long hold is followed by a quick new press', () => {
-    // The field bug: dictate (long hold), release, immediately press again.
-    physicallyDown.current = true
-    press('down')
-    vi.advanceTimersByTime(HOTKEY.tapMaxMs + 40) // longer than a tap
-    press('up')
-    expect(recorded.ends).toBe(1)
-
-    vi.advanceTimersByTime(HOTKEY.doubleTapMs - 60) // inside the double-tap window
-    press('down')
-    // A new dictation, not hands-free.
-    expect(recorded.toggles).toBe(0)
-    expect(recorded.begins).toBe(2)
-  })
-
-  it('a quick tap while hands-free is latched exits hands-free (PLAN §2.1)', () => {
-    press('doubleTap')
-    expect(handsFree.current).toBe(true)
-    press('up') // the latch's own trailing up
-
-    vi.advanceTimersByTime(2_000)
-    physicallyDown.current = true
-    press('down')
-    vi.advanceTimersByTime(100)
-    physicallyDown.current = false
-    press('up') // a quick tap
-    expect(handsFree.current).toBe(false)
-    expect(recorded.toggles).toBe(2)
-    expect(recorded.ends).toBe(0) // exited via toggle, not via end()
-  })
-})
-
-describe('toggle activation', () => {
-  it('down starts, next down stops, ups are ignored', () => {
-    bridge.stop()
-    bridge = makeBridge(config({ activation: 'toggle', doubleTapHandsFree: false }))
-
-    press('down')
-    expect(recorded.begins).toBe(1)
-    press('up')
-    expect(recorded.ends).toBe(0)
-    vi.advanceTimersByTime(1_000)
-    press('down')
-    expect(recorded.ends).toBe(1)
+    expect(dictation.log).toEqual(['begin', 'latch'])
+    expect(dictation.handsFree).toBe(true)
   })
 })
 

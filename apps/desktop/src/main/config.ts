@@ -238,6 +238,14 @@ export const HOTKEY = {
    */
   tapMaxMs: 300,
   /**
+   * How long a released tap keeps its session open, waiting to see whether it
+   * was the first half of a double-tap. Measured from the release, so it
+   * always covers the rest of `doubleTapMs` (which runs from the first down),
+   * plus slack for the second edge's trip from the tap thread. Only a lone
+   * tap pays it — a hold ends on release.
+   */
+  tapSettleMs: 450,
+  /**
    * While a physical hold is live, the bridge asks the HID system this often
    * whether the key is actually still down. Event delivery can lose an up —
    * a tap disabled for slowness, another app's active tap — and a lost up

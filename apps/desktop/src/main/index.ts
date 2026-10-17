@@ -424,11 +424,10 @@ async function bootstrap(): Promise<void> {
     intents: {
       begin: () => orchestrator.begin(),
       end: (options) => orchestrator.end(options),
-      toggleHandsFree: () => {
-        if (orchestrator.handsFree) orchestrator.stopHandsFree()
-        else orchestrator.startHandsFree()
-      },
+      startHandsFree: () => orchestrator.startHandsFree(),
+      stopHandsFree: () => orchestrator.stopHandsFree(),
       isHandsFree: () => orchestrator.handsFree,
+      isListening: () => orchestrator.phase === 'listening',
     },
   })
 

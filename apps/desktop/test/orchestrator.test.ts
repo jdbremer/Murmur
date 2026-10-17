@@ -583,6 +583,28 @@ describe('hands-free (PLAN §5)', () => {
     expect(orchestrator.phase).toBe('listening')
   })
 
+  it('refuses to latch an utterance that is already finishing', async () => {
+    // The capture renderer's flush is a round trip. A latch that landed inside
+    // it used to put the hands-free pill up on a session the finish then tore
+    // down — a double-tap that "didn't stay on". Refusing is the honest answer;
+    // the hotkey bridge now holds a tap open so a double-tap never gets here.
+    let flushed!: () => void
+    harness.deps.audio.finish = () =>
+      new Promise<void>((resolve) => {
+        flushed = resolve
+      })
+    orchestrator.begin()
+    feed(orchestrator, roomTone(300))
+    orchestrator.end({ fromTap: true })
+    orchestrator.startHandsFree()
+    expect(orchestrator.handsFree).toBe(false)
+
+    flushed()
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+    expect(harness.events.some((event) => event.state === 'error')).toBe(false)
+    expectSettledIdle()
+  })
+
   it('starts from idle when hands-free is latched with nothing running', () => {
     orchestrator.startHandsFree()
     expect(orchestrator.phase).toBe('listening')

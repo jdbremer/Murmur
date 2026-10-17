@@ -385,12 +385,12 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   /**
    * Finish the current utterance.
    *
-   * `fromTap` marks a press short enough to be the first half of a double-tap.
-   * It changes nothing about how the audio is handled — the utterance is still
-   * transcribed, because a 300 ms press carries 300 ms of pre-roll with it and
-   * can genuinely contain a word. It only suppresses the *"Didn't catch that"*
-   * that an empty one would otherwise produce, because the second tap has not
-   * had time to arrive yet and the user is mid-gesture, not mid-mistake.
+   * `fromTap` marks a lone tap — a press short enough that it could have
+   * opened a double-tap, whose second half never came. It changes nothing
+   * about how the audio is handled — the utterance is still transcribed,
+   * because a short press can genuinely contain a word. It only suppresses the
+   * *"Didn't catch that"* an empty one would otherwise produce: a tap is far
+   * more often a gesture than an attempt to dictate.
    */
   end(options: { fromTap?: boolean } = {}): void {
     if (this.#phase !== 'listening') return
@@ -400,6 +400,13 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
   /** Latch hands-free mode (double-tap). */
   startHandsFree(): void {
+    if (this.#phase === 'listening' && this.#finishing) {
+      // Already flushing toward a transcript. Latching here used to show the
+      // hands-free pill on a session that the finish then tore down, which is
+      // exactly how a double-tap "sometimes didn't stay on".
+      this.#log.debug('ignoring startHandsFree() while the utterance is finishing')
+      return
+    }
     if (this.#phase === 'listening') {
       this.#handsFree = true
       // Hands-free never edits a selection: a latched session would fire the
@@ -492,8 +499,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     // It used to: ~800 ms of quiet finalised the utterance and, because
     // finishing clears the latch, dropped the user out of the mode entirely
     // after a single sentence. Pausing to think is not a decision to stop
-    // talking, and the pill's own tooltip — "tap your key again or press Esc
-    // to stop" — promises the user owns that decision. Now they do. The only
+    // talking, and the pill's own tooltip — "tap your key to finish, Esc to
+    // discard" — promises the user owns that decision. Now they do. The only
     // automatic end is AUDIO.maxUtteranceMs, handled by the cap above.
   }
 

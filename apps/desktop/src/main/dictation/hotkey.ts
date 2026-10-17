@@ -8,40 +8,68 @@ import { createLogger, type Logger } from '../logging'
  * (PLAN §2.1, §4).
  *
  * The native module reports `down`, `up` and `doubleTap`; this class decides
- * what each means given the user's activation mode, and it is where the timing
- * rules live so they can be tested without an event tap:
+ * what each means given the user's activation mode and what the dictation is
+ * doing right now. It is where the gesture rules live, so they can be tested
+ * without an event tap. With **hold** activation (the default):
  *
- *  - **hold** (default) — down starts, up finishes. A down/up pair shorter than
- *    {@link HOTKEY.minHoldMs} is discarded as a stray tap, which is what stops
- *    a mis-brushed `fn` from firing an empty dictation.
- *  - **toggle** — down starts, the next down finishes. Ups are ignored.
- *  - **double-tap** — two downs inside {@link HOTKEY.doubleTapMs} latch
- *    hands-free. The native module detects this itself (it has the precise
- *    timestamps), but the same rule is implemented here as a fallback for
- *    builds whose tap only reports down/up, and so the behaviour is testable.
+ *  | state                  | gesture                     | result                              |
+ *  |------------------------|-----------------------------|-------------------------------------|
+ *  | idle                   | hold                        | push-to-talk: down begins, up ends  |
+ *  | idle                   | tap                         | the session stays open for          |
+ *  |                        |                             | {@link HOTKEY.tapSettleMs}, then    |
+ *  |                        |                             | ends quietly                        |
+ *  | idle                   | double-tap                  | latch hands-free                    |
+ *  | tap still settling     | a press that is not a       | joins the open session as a hold    |
+ *  |                        | double-tap                  |                                     |
+ *  | hands-free             | any press (tap or hold)     | stop and insert, on the down edge   |
+ *  | hands-free             | double-tap                  | stop and insert once; the 2nd tap   |
+ *  |                        |                             | does nothing                        |
+ *
+ * Esc (escape.ts) discards in any listening state.
+ *
+ * With **toggle** activation every press flips listening on or off, and a
+ * double-tap reads as a single "on".
+ *
+ * Two rules carry most of the weight:
+ *
+ *  - **A tap does not end its session straight away.** It used to: the first
+ *    tap of a double-tap ran a whole begin → finish, and the second tap then
+ *    raced that finish. Landing while the audio was still flushing, it latched
+ *    a session that was already being torn down; landing a little later, it was
+ *    ignored while the first tap's breath was transcribed and typed. Holding
+ *    the tap's session open until the second press can no longer arrive means
+ *    a double-tap latches the very session the first tap opened.
+ *  - **A press that decides something absorbs the presses right behind it.**
+ *    Within {@link HOTKEY.doubleTapMs} of a press that latched, stopped or
+ *    toggled, further presses are swallowed — so a double-tap while latched
+ *    stops once instead of stopping and then starting a fresh session.
  *
  * Nothing here reads key *content*: the tap is listen-only for the configured
  * hotkey, and no other key event is seen, logged or buffered (PLAN §10.5).
  */
 
 export interface HotkeyIntents {
-  /** Start dictating (push-to-talk down, or toggle-on). */
+  /** Start a push-to-talk (or toggle-on) utterance. */
   begin(): void
   /**
    * Finish the current utterance (push-to-talk up, or toggle-off).
    *
-   * `fromTap` means the press was short enough to be the opening half of a
+   * `fromTap` means the press was a lone tap that could have opened a
    * double-tap, so an empty result is expected rather than worth reporting.
    */
   end(options?: { fromTap?: boolean }): void
-  /** Latch hands-free mode (or unlatch it — the intent is a toggle). */
-  toggleHandsFree(): void
+  /** Latch hands-free: from idle, or by promoting the utterance in progress. */
+  startHandsFree(): void
+  /** Leave hands-free, finalising and inserting what has been said. */
+  stopHandsFree(): void
   /**
-   * Is hands-free currently latched? PLAN §2.1's exit gesture is "tap again":
-   * a quick tap while latched must stop hands-free rather than fire an empty
-   * begin/end pair.
+   * Is hands-free latched? Asked rather than tracked: a session can also be
+   * latched from the pill's Dictate button and ended by Esc, the length cap or
+   * an error, none of which pass through this bridge.
    */
-  isHandsFree?(): boolean
+  isHandsFree(): boolean
+  /** Is an utterance currently listening? Toggle activation asks, for the same reason. */
+  isListening(): boolean
 }
 
 export interface HotkeyBridgeOptions {
@@ -59,14 +87,21 @@ export class HotkeyBridge {
 
   #config: HotkeyConfig | null = null
   #running = false
-  #downAt: number | null = null
+  /** When the press in progress went down; `null` between presses. */
+  #pressAt: number | null = null
+  /** Whether that press is a push-to-talk hold its `up` should end. */
+  #holding = false
+  /** The previous press's down, for the fallback double-tap rule. */
   #lastDownAt: number | null = null
   /** Whether the previous press ended as a quick tap (for tap-then-tap). */
   #lastPressWasTap = false
-  /** Toggle mode only: whether a toggle-on is currently active. */
-  #toggled = false
-  /** Set when a double-tap latched, so the following `up` does not stop it. */
-  #latched = false
+  /**
+   * When the last press that latched, stopped or toggled went down. Presses
+   * inside {@link HOTKEY.doubleTapMs} of it belong to the same gesture.
+   */
+  #decidedAt: number | null = null
+  /** A released tap whose session is held open in case a second tap follows. */
+  #settlingTap: NodeJS.Timeout | null = null
   /**
    * While a *physical* hold is live, polls the HID system for the key's true
    * state. Event delivery can lose the up edge — the OS disables a slow tap,
@@ -165,11 +200,12 @@ export class HotkeyBridge {
       this.#startRetry = null
     }
     this.#stopWatchdog()
-    this.#downAt = null
+    this.#cancelSettlingTap()
+    this.#pressAt = null
+    this.#holding = false
     this.#lastDownAt = null
     this.#lastPressWasTap = false
-    this.#toggled = false
-    this.#latched = false
+    this.#decidedAt = null
   }
 
   /**
@@ -177,7 +213,7 @@ export class HotkeyBridge {
    *
    * The orchestrator calls this after a cancel or a failure. Clearing only the
    * native side leaves this bridge believing a hold is still in progress:
-   * `#downAt` stays set, and the guard in `handle('down')` then swallows the
+   * `#pressAt` stays set, and the guard in `handle('down')` then swallows the
    * user's next press as auto-repeat. The watchdog recovers a real hold after
    * two misses, but it is never armed for synthetic edges — so in the dev and
    * agent paths the hotkey would simply stop responding.
@@ -189,8 +225,10 @@ export class HotkeyBridge {
       this.#log.warn('releasing the hotkey latch failed:', error)
     }
     this.#stopWatchdog()
-    this.#downAt = null
-    this.#latched = false
+    // A cancelled session has nothing left for a settling tap to end.
+    this.#cancelSettlingTap()
+    this.#pressAt = null
+    this.#holding = false
   }
 
   /** Rebind without losing the current state (settings change). */
@@ -205,100 +243,137 @@ export class HotkeyBridge {
    * pipeline on a machine with no event tap.
    */
   handle(event: HotkeyEvent): void {
-    const config = this.#config
-    const activation = config?.activation ?? 'hold'
+    const activation = this.#config?.activation ?? 'hold'
     const now = this.#now()
 
-    switch (event.type) {
-      case 'doubleTap': {
-        this.#stopWatchdog()
-        if (config?.doubleTapHandsFree === false) return
-        this.#latched = true
-        this.#downAt = null
-        this.#intents.toggleHandsFree()
-        return
-      }
-
-      case 'down': {
-        // A repeated down while already held is auto-repeat or delivery noise,
-        // never a new press — counting it as one is how a single long hold
-        // used to read as a double-tap.
-        if (activation === 'hold' && this.#downAt !== null) return
-
-        // Fallback double-tap detection for taps the native layer did not
-        // classify itself. Tap-then-tap only: the previous press must have
-        // *ended*, quickly — a long dictation hold followed by a fast new
-        // press is two intents, not one gesture.
-        const previous = this.#lastDownAt
-        const previousWasTap = this.#lastPressWasTap
-        this.#lastDownAt = now
-        if (
-          config?.doubleTapHandsFree !== false &&
-          previous !== null &&
-          previousWasTap &&
-          now - previous <= HOTKEY.doubleTapMs
-        ) {
-          this.#latched = true
-          this.#downAt = null
-          this.#intents.toggleHandsFree()
-          return
-        }
-
-        if (activation === 'toggle') {
-          this.#toggled = !this.#toggled
-          if (this.#toggled) this.#intents.begin()
-          else this.#intents.end()
-          return
-        }
-
-        this.#latched = false
-        this.#downAt = now
-        this.#intents.begin()
-        if (event.synthetic !== true) this.#armWatchdog()
-        return
-      }
-
-      case 'up': {
-        this.#stopWatchdog()
-        if (activation === 'toggle') return
-
-        const downAt = this.#downAt
-        this.#downAt = null
-        const heldMs = downAt !== null ? now - downAt : null
-        this.#lastPressWasTap = heldMs !== null && heldMs <= HOTKEY.tapMaxMs
-
-        // A double-tap latched hands-free; the trailing `up` must not end it.
-        if (this.#latched) {
-          this.#latched = false
-          return
-        }
-
-        // PLAN §2.1: while hands-free is latched, "tap again" exits it.
-        if (this.#lastPressWasTap && this.#intents.isHandsFree?.() === true) {
-          this.#intents.toggleHandsFree()
-          return
-        }
-
-        if (heldMs !== null && heldMs < HOTKEY.minHoldMs) {
-          // Too short to be a deliberate hold. End the utterance anyway — the
-          // orchestrator's min-duration guard turns it into "no speech", which
-          // is a clearer outcome than silently swallowing the key.
-          this.#log.debug(`tap shorter than ${HOTKEY.minHoldMs} ms`)
-        }
-
-        // A tap while double-tap-to-latch is on is ambiguous *at this moment*:
-        // the second press has up to `doubleTapMs` still to arrive, and the
-        // native tap reports it as `doubleTap` rather than a second `down`, so
-        // there is nothing here to wait on. Ending is still right — the audio
-        // may hold a real word, since a 300 ms press carries 300 ms of pre-roll
-        // — but an *empty* one must not flash "Didn't catch that" a moment
-        // before hands-free latches. Telling the orchestrator the press was a
-        // tap lets it stay quiet in exactly that case and nowhere else.
-        const mightOpenADoubleTap = this.#lastPressWasTap && config?.doubleTapHandsFree !== false
-        this.#intents.end({ fromTap: mightOpenADoubleTap })
-        return
-      }
+    if (event.type === 'up') {
+      if (activation === 'toggle') return
+      this.#release(now)
+      return
     }
+
+    if (activation === 'toggle') this.#togglePress(now)
+    else this.#holdPress(event, now)
+  }
+
+  /** A press (`down` or `doubleTap`) under hold activation. */
+  #holdPress(event: HotkeyEvent, now: number): void {
+    // A repeated down while already held is auto-repeat or delivery noise,
+    // never a new press — counting it as one is how a single long hold
+    // used to read as a double-tap.
+    if (event.type === 'down' && this.#pressAt !== null) return
+    // The native layer only classifies double-taps while the setting is on; a
+    // stray one from a listener started under the old config means nothing.
+    const doubleTapEnabled = this.#config?.doubleTapHandsFree !== false
+    if (event.type === 'doubleTap' && !doubleTapEnabled) return
+
+    const previousDownAt = this.#lastDownAt
+    const previousWasTap = this.#lastPressWasTap
+    this.#lastDownAt = now
+    this.#lastPressWasTap = false
+    this.#holding = false
+    // A synthetic `doubleTap` (the Developer card, the agent CLI) is a whole
+    // gesture: nothing sends an up after it, and tracking it as a live press
+    // would swallow every simulated down that follows as auto-repeat.
+    if (!(event.type === 'doubleTap' && event.synthetic === true)) {
+      this.#pressAt = now
+      if (event.synthetic !== true) this.#armWatchdog()
+    }
+
+    // The tail of a gesture already acted on: a double-tap that stopped
+    // hands-free, or a third tap after one that latched it.
+    if (this.#decidedAt !== null && now - this.#decidedAt <= HOTKEY.doubleTapMs) return
+
+    // Hands-free: any press, tap or hold, stops and inserts. On the down edge,
+    // so a slow tap cannot fall between "tap" and "hold" and do nothing.
+    if (this.#intents.isHandsFree()) {
+      this.#cancelSettlingTap()
+      this.#decidedAt = now
+      this.#intents.stopHandsFree()
+      return
+    }
+
+    // The native module classifies double-taps itself (it has the precise
+    // timestamps); the same tap-then-tap rule is applied here for builds whose
+    // tap reports only down/up. The previous press must have *ended*, quickly
+    // — a long dictation hold followed by a fast new press is two intents.
+    const isDoubleTap =
+      doubleTapEnabled &&
+      (event.type === 'doubleTap' ||
+        (previousWasTap && previousDownAt !== null && now - previousDownAt <= HOTKEY.doubleTapMs))
+    if (isDoubleTap) {
+      // The first tap's session is still open, so this promotes it in place.
+      this.#cancelSettlingTap()
+      this.#decidedAt = now
+      this.#intents.startHandsFree()
+      return
+    }
+
+    this.#holding = true
+    // Pressed again after a tap, too late for a double-tap: the tap's session
+    // is still listening, so this press carries on with it as a hold rather
+    // than being refused as a begin() while busy.
+    if (this.#settlingTap !== null) {
+      this.#cancelSettlingTap()
+      return
+    }
+    this.#intents.begin()
+  }
+
+  /** An `up` under hold activation. */
+  #release(now: number): void {
+    this.#stopWatchdog()
+    const pressAt = this.#pressAt
+    // No press on record: a doubled up, or one released by `releaseLatch()`.
+    if (pressAt === null) return
+    this.#pressAt = null
+
+    const heldMs = now - pressAt
+    const wasTap = heldMs <= HOTKEY.tapMaxMs
+    this.#lastPressWasTap = wasTap
+
+    // A press that latched, stopped or was absorbed has nothing to end.
+    if (!this.#holding) return
+    this.#holding = false
+
+    if (wasTap && this.#config?.doubleTapHandsFree !== false) {
+      // Possibly the first half of a double-tap. Keep listening until a second
+      // tap can no longer arrive; only then is this a lone tap. The audio is
+      // still transcribed — a short press can hold a real word — but an empty
+      // one closes quietly rather than flashing "Didn't catch that".
+      this.#settlingTap = setTimeout(() => {
+        this.#settlingTap = null
+        this.#intents.end({ fromTap: true })
+      }, HOTKEY.tapSettleMs)
+      this.#settlingTap.unref?.()
+      return
+    }
+
+    if (heldMs < HOTKEY.minHoldMs) {
+      // Too short to be a deliberate hold. End the utterance anyway — the
+      // orchestrator's min-duration guard turns it into "no speech", which
+      // is a clearer outcome than silently swallowing the key.
+      this.#log.debug(`tap shorter than ${HOTKEY.minHoldMs} ms`)
+    }
+    this.#intents.end()
+  }
+
+  /**
+   * A press under toggle activation: on if idle, off if listening. Ups are
+   * ignored. A double-tap is two presses inside the absorb window, so it reads
+   * as a single "on" — the second press must not switch straight back off.
+   */
+  #togglePress(now: number): void {
+    if (this.#decidedAt !== null && now - this.#decidedAt <= HOTKEY.doubleTapMs) return
+    this.#decidedAt = now
+    if (this.#intents.isHandsFree()) this.#intents.stopHandsFree()
+    else if (this.#intents.isListening()) this.#intents.end()
+    else this.#intents.begin()
+  }
+
+  #cancelSettlingTap(): void {
+    if (this.#settlingTap !== null) clearTimeout(this.#settlingTap)
+    this.#settlingTap = null
   }
 
   #armWatchdog(): void {
@@ -322,7 +397,7 @@ export class HotkeyBridge {
 
     let misses = 0
     this.#watchdog = setInterval(() => {
-      if (this.#downAt === null) {
+      if (this.#pressAt === null) {
         this.#stopWatchdog()
         return
       }
