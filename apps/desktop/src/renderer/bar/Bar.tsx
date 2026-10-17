@@ -1116,7 +1116,7 @@ function RecordingDot(): React.JSX.Element {
 function HandsFreeDot(): React.JSX.Element {
   return (
     <span
-      title="Hands-free — tap your key again or press Esc to stop"
+      title="Hands-free — tap your key to finish, Esc to discard"
       className="bar-dot-pulse absolute left-[7px] top-1/2 size-[5px] -translate-y-1/2 rounded-full"
       style={{ background: '#6ee7a8', boxShadow: '0 0 6px rgba(110,231,168,0.8)' }}
     />

@@ -188,7 +188,7 @@ export function SettingsSection(): React.JSX.Element {
         </Row>
         <Row
           label="Double-tap for hands-free"
-          hint="Tap twice to latch dictation on; tap again or press Esc to stop."
+          hint="Tap twice to latch dictation on. Tap your key again to finish, or press Esc to discard."
         >
           <Toggle
             label="Double-tap for hands-free"

@@ -57,7 +57,7 @@ The signature element: a small dark capsule floating at the bottom-center of the
 |---|---|---|
 | Idle | small capsule, dim dots | per visibility mode |
 | Listening | expands to ~84 px; one continuous line that bends with live mic amplitude at 60 fps, white-on-dark. Silence is a dead-flat hairline — the resting sliver itself — so the pill appears to wake rather than be replaced | hotkey down |
-| Hands-free | same + small persistent indicator dot for the latched mode | double-tap hotkey (exit: tap again or Esc) |
+| Hands-free | same + small persistent indicator dot for the latched mode | double-tap hotkey (exit: any press of the key finishes and inserts; Esc discards; a double-tap while latched finishes once) |
 | Processing | bars collapse into a left→right shimmer sweep | hotkey up |
 | Inserted | quick ✓ pulse, then contracts to idle or hides | text injected |
 | Error | warm-red tint, pill expands to fit a short message ("Didn't catch that", "Mic in use", "Secure field — can't type here"), auto-dismiss ~2.5 s | failure |
@@ -222,7 +222,7 @@ Sequencing: Windows right after macOS v1.0 (well-trodden mechanics). Linux last 
 
 - Format: 16 kHz mono Float32 (what every candidate STT model wants). Downsample in an `AudioWorklet`; ship ~100 ms frames over IPC.
 - Pre-roll ring buffer: capture starts *on hotkey-down*, but keep a ~300 ms rolling pre-buffer once the mic stream is warm so first syllables aren't clipped; mic stream is opened lazily on first dictation and kept warm for a configurable idle window (default 5 min) to avoid cold-start latency.
-- **VAD (no-ML, policy-clean)**: an energy/spectral gate in the WebRTC-VAD lineage, implemented in-process — trims leading/trailing silence before STT and segments meeting capture; hard cap per-utterance length (default 5 min, configurable). It deliberately does **not** end a hands-free session: silence is a pause for thought, not a decision to stop, and §2.1 promises the user ends the mode themselves (tap again or Esc). Deliberately *not* Silero VAD (non-US origin): the US-only policy holds even for utility models.
+- **VAD (no-ML, policy-clean)**: an energy/spectral gate in the WebRTC-VAD lineage, implemented in-process — trims leading/trailing silence before STT and segments meeting capture; hard cap per-utterance length (default 5 min, configurable). It deliberately does **not** end a hands-free session: silence is a pause for thought, not a decision to stop, and §2.1 promises the user ends the mode themselves (a press of the key, or Esc). Deliberately *not* Silero VAD (non-US origin): the US-only policy holds even for utility models.
 - Echo/noise: rely on macOS voice-processing input (`echoCancellation: true` constraint) — good enough v1; revisit if AirPods/laptop-mic feedback complaints appear.
 - Audio is held in memory only and discarded after transcription unless the user opts into retention (§10).
 
