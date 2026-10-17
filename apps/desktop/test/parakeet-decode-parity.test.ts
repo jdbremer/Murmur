@@ -19,8 +19,9 @@ import { decodeTokens, loadTokenizer } from '../src/main/engines/stt/onnx/tokeni
  * is self-consistent but says nothing about whether it matches what Parakeet
  * actually does. These fixtures are the missing half: the real decisions the
  * exported model made — which token, which duration bin, at every joint call —
- * captured from four utterances whose transcripts were verified 10/10 against
- * `transformers`' own `generate()`.
+ * captured from clips whose transcripts are identical to `transformers`' own
+ * `generate()`, which `check_parakeet.py parity` refuses to write a fixture
+ * without.
  *
  * Replaying them exercises the parts of the loop that a hand-written script is
  * least likely to stress: real transducers emit long runs of blanks with
@@ -31,9 +32,10 @@ import { decodeTokens, loadTokenizer } from '../src/main/engines/stt/onnx/tokeni
  *
  * One fixture per shipped checkpoint. Parakeet Ultra is a post-training of
  * v3 on the same architecture and tokenizer, so it rides the same loop — and
- * its fixture is what proves that, rather than the model card saying so. Its
- * clips include "7.15", which v3's per-channel int8 export drops the point
- * from, and the real speech in `granite-speech/speech-pcm.json`.
+ * its fixture is what proves that, rather than the model card saying so. Both
+ * fixtures use the same six clips, including "7.15", which v3's original
+ * per-channel int8 export dropped the point from, and the real speech in
+ * `granite-speech/speech-pcm.json`.
  *
  * What this deliberately does *not* cover: argmax over real logits, and the
  * log-probability arithmetic. Both need full 8198-wide logit vectors per step,

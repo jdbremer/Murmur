@@ -174,13 +174,13 @@ Pinned for the catalog entry: model revision
 `73175eb7aeb0d82f1e2a6b53b3aabc10a90bcd0b`, processor revision
 `541d1f99c6b0c3cd0b11a95167540bb8edefd82b`.
 
-### The quantisation the v3 release shipped is lossy
+### The quantisation v3 first shipped with is lossy
 
 `check_parakeet.py parity` puts ten `say` sentences, plus the real speech in
 `apps/desktop/test/__fixtures__/granite-speech/speech-pcm.json`, through both
 `transformers`' fp32 `generate()` and the ONNX graphs. Ultra agrees on every
-clip under both int8 recipes, so that test cannot tell them apart. (The
-shipped v3 int8 manages 9 of 10: it drops the point from "7.15".) Real speech
+clip under both int8 recipes, so that test cannot tell them apart. (v3's
+first int8 release managed 9 of 10: it drops the point from "7.15".) Real speech
 can. On 80 LibriSpeech test-other and Earnings-22 clips, against the same fp32
 reference:
 
@@ -195,7 +195,7 @@ Dynamic quantisation pushes every activation through one per-tensor uint8
 range at runtime, and the Conformer's activations do not fit one. Block-wise
 int8 gives every 32 weights their own scale and, at `accuracy_level=4`, every 32
 activations too. It is now `--quantize`'s default, and
-`--quantize per-channel` remains only to reproduce the v3 release. The 1x1
+`--quantize per-channel` remains only to reproduce v3's first release. The 1x1
 convolutions and the LSTM stay fp32, which is where the extra 330 MB comes from.
 `onnxruntime-node` 1.27, the version the app ships, gives bit-identical output
 to Python's 1.29 for all three block-wise graphs.
@@ -208,17 +208,45 @@ English normaliser, 45 minutes of audio. A spot check for comparing
 checkpoints on identical clips, not a leaderboard number. The AMI and Earnings
 shards in particular run higher than the full sets.
 
-| set                    | v3 as shipped | v3, block-wise | Ultra, block-wise | Ultra, fp32 PyTorch |
-| ---------------------- | ------------- | -------------- | ----------------- | ------------------- |
-| LibriSpeech test-clean | 2.83          | 1.80           | **1.59**          | 1.54                |
-| LibriSpeech test-other | 7.79          | 3.73           | **3.39**          | 3.44                |
-| AMI                    | 21.27         | 16.63          | **16.14**         | 15.65               |
-| Earnings-22            | 17.78         | 10.35          | **8.86**          | 8.12                |
-| GigaSpeech             | 12.24         | **9.99**       | 10.15             | 9.68                |
-| mean of sets           | 12.38         | 8.50           | **8.03**          | 7.69                |
+| set                    | v3, first release | v3, block-wise | Ultra, block-wise | Ultra, fp32 PyTorch |
+| ---------------------- | ----------------- | -------------- | ----------------- | ------------------- |
+| LibriSpeech test-clean | 2.83              | 1.80           | **1.59**          | 1.54                |
+| LibriSpeech test-other | 7.79              | 3.73           | **3.39**          | 3.44                |
+| AMI                    | 21.27             | 16.63          | **16.14**         | 15.65               |
+| Earnings-22            | 17.78             | 10.35          | **8.86**          | 8.12                |
+| GigaSpeech             | 12.24             | **9.99**       | 10.15             | 9.68                |
+| mean of sets           | 12.38             | 8.50           | **8.03**          | 7.69                |
 
 Two separate gains. Fixing the quantisation takes v3 from 12.4 % to 8.5 %.
 Moving to Ultra takes it to 8.0 %, better on four sets of five, with GigaSpeech
 within noise at 100 clips. Both int8 graphs run at about 31x realtime with
 default threads. Ultra also still hears "Murmur" as "Murma", as v3 does.
 
+### v3, re-released block-wise
+
+The `parakeet-tdt-0.6b-v3-int8` entry now points at release tag
+`models-parakeet-tdt-0.6b-v3-r2`, the same weights quantised block-wise, and
+`models-parakeet-tdt-0.6b-v3` keeps the per-channel files it was cut with. Tags
+are never re-cut: a new file gets a new tag. The id stays the same, so an
+existing install no longer matches the catalog's file sizes, shows as not
+installed, and downloads the new files into the same directory. `vocab.json` is
+byte-identical and is skipped.
+
+```bash
+python3 scripts/models/export_parakeet.py \
+  --model nvidia/parakeet-tdt-0.6b-v3 \
+  --revision 541d1f99c6b0c3cd0b11a95167540bb8edefd82b \
+  --out build/parakeet-tdt-0.6b-v3-onnx --quantize
+
+python3 scripts/models/check_parakeet.py parity \
+  --onnx build/parakeet-tdt-0.6b-v3-onnx-int8 \
+  --model nvidia/parakeet-tdt-0.6b-v3 \
+  --revision 541d1f99c6b0c3cd0b11a95167540bb8edefd82b \
+  --say --audio apps/desktop/test/__fixtures__/granite-speech/speech-pcm.json \
+  --fixture apps/desktop/test/__fixtures__/parakeet/decode.json \
+  --fixture-clips speech-pcm.json utt1.wav utt2.wav utt3.wav utt8.wav utt10.wav
+```
+
+All 11 clips are identical to `generate()`, "7.15" included, and
+`decode.json` was recaptured from the same six clips as Ultra's fixture. The
+download grows from 631 MB to 959 MB.

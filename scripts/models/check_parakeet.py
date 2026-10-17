@@ -51,7 +51,7 @@ import numpy as np
 
 SAMPLE_RATE = 16_000
 
-# Spoken by macOS `say` for `parity --say`: the four utterances the v3 fixture
+# Spoken by macOS `say` for `parity --say`: the four utterances the first v3 fixture
 # was captured from, plus the rest of the original ten. "Murmur" is in three of
 # them on purpose — v3 hears it as "Murma".
 SAY_SENTENCES = [
