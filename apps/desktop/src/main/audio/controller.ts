@@ -48,6 +48,9 @@ export class CaptureController implements AudioController {
   readonly #leases = new Set<symbol>()
   /** True while the dictation path has the mic open, via the legacy calls. */
   #dictating = false
+  #generation = 0
+  #nextFlush = 0
+  #flush: { id: number; complete: () => void; promise: Promise<void> } | null = null
 
   constructor(options: {
     ipc: MainIpc
@@ -72,6 +75,8 @@ export class CaptureController implements AudioController {
   // one part of the app with the least room for error.
 
   start(deviceId: string | null): void {
+    this.#generation++
+    this.#flush?.complete()
     this.#deviceId = deviceId
     this.#dictating = true
     this.#send('start', deviceId)
@@ -80,6 +85,8 @@ export class CaptureController implements AudioController {
   stop(): void {
     if (!this.#dictating) return
     this.#dictating = false
+    this.#generation++
+    this.#flush?.complete()
     // A meeting may still be recording, and it outranks this: releasing here
     // would take the microphone out from under an hour-long recording because
     // a three-second dictation finished.
@@ -90,7 +97,47 @@ export class CaptureController implements AudioController {
     this.#send('release', this.#deviceId)
   }
 
+  /** Flush the final partial worklet frame before draining dictation's audio. */
+  finish(): Promise<void> {
+    if (this.#flush) return this.#flush.promise
+    const target = this.#target()
+    if (!this.#dictating || !target) {
+      this.stop()
+      return Promise.resolve()
+    }
+    const generation = this.#generation
+    const id = ++this.#nextFlush
+    let resolve!: () => void
+    const promise = new Promise<void>((done) => {
+      resolve = done
+    })
+    // A dead renderer must not hold the microphone or finalization indefinitely.
+    const timer = setTimeout(() => this.flushed(id), 250)
+    this.#flush = {
+      id,
+      promise,
+      complete: () => {
+        clearTimeout(timer)
+        this.#flush = null
+        if (generation === this.#generation) this.stop()
+        resolve()
+      },
+    }
+    this.#ipc.emit(target, 'audio.command', {
+      action: 'flush',
+      deviceId: this.#deviceId,
+      requestId: id,
+    })
+    return promise
+  }
+
+  flushed(requestId: number): void {
+    if (this.#flush?.id === requestId) this.#flush.complete()
+  }
+
   release(): void {
+    this.#generation++
+    this.#flush?.complete()
     this.#dictating = false
     if (this.#leases.size > 0) {
       this.#log.debug('release ignored — a meeting still holds the mic')
@@ -144,6 +191,8 @@ export class CaptureController implements AudioController {
   }
 
   dispose(): void {
+    this.#generation++
+    this.#flush?.complete()
     this.#leases.clear()
   }
 

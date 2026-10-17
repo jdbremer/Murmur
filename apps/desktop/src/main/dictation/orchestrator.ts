@@ -14,7 +14,7 @@ import {
   type Transcript,
 } from '@murmur/shared'
 
-import { AUDIO, TIMEOUTS } from '../config'
+import { AUDIO, DICTATION_STREAM, TIMEOUTS } from '../config'
 import { createLogger, redact, type Logger } from '../logging'
 import { SilenceTracker, trimSilence } from '../audio/vad'
 import { PreRollBuffer, UtteranceBuffer } from '../audio/buffer'
@@ -27,7 +27,7 @@ import {
   maxOutputTokens,
   shouldSkipPolish,
 } from '../engines/polish/prompt'
-import type { PolishEngine, SttEngine } from '../engines/types'
+import type { PolishEngine, PolishRequest, SttEngine } from '../engines/types'
 import { wordsRemovedByPolish } from '../store/stats'
 import { categoryForBundleId, isMessagingApp } from './app-category'
 import { applyFileTags } from './code-context'
@@ -36,6 +36,9 @@ import { padForCursor } from './spacing'
 import { stripTrailingPeriod } from './trailing-period'
 import type { InjectionResult, TextInjector } from './injector'
 import type { DictationStateMachine } from './state-machine'
+import { DictationLatency } from './latency'
+import { IncrementalTranscriber } from './incremental-transcriber'
+import { SpeculativePolisher } from './speculative-polisher'
 
 /**
  * The dictation loop (PLAN §3.2), and the thing PLAN §15.1 means by "the state
@@ -142,6 +145,9 @@ export interface OrchestratorDeps {
   log?: Logger
   /** Injected for tests. */
   now?(): number
+  monotonicNow?(): number
+  /** Shares the interactive STT queue with file and meeting transcription. */
+  runStt?(work: () => Promise<Transcript>, signal: AbortSignal): Promise<Transcript>
 }
 
 export interface OrchestratorSettings {
@@ -157,6 +163,8 @@ export interface AudioController {
   start(deviceId: string | null): void
   /** Stop streaming and close the device. */
   stop(): void
+  /** Deliver the worklet's partial final frame, then close capture. */
+  finish?(): Promise<void>
   /** Close the stream entirely. */
   release(): void
 }
@@ -220,6 +228,11 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    * `processing` with no error — the dead end PLAN §15.1 forbids.
    */
   #runId = 0
+  #incremental: IncrementalTranscriber | null = null
+  readonly #speculation = new SpeculativePolisher()
+  #releasePolish: (() => void) | null = null
+  #prepareAbort: AbortController | null = null
+  #preparedEngine: PolishEngine | null = null
 
   constructor(deps: OrchestratorDeps) {
     super()
@@ -302,6 +315,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#finishing = false
     this.#context = {
       startedAt: this.#now(),
+      latency: new DictationLatency(this.#deps.monotonicNow),
+      sttEngine: stt,
       frontmostBundleId: frontmost?.bundleId ?? null,
       frontmostAppName: frontmost?.name ?? null,
       category,
@@ -326,9 +341,41 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#preRoll.clear()
 
     this.#phase = 'listening'
+    this.#abort = new AbortController()
+    const context = this.#context
+    const signal = this.#abort.signal
+    this.#incremental = new IncrementalTranscriber({
+      buffer: this.#buffer,
+      signal,
+      transcribe: (pcm, requestSignal) => this.#transcribe(context, pcm, requestSignal),
+      onSpeech: () => this.#speculation.cancel(),
+      onPartial: (text) => {
+        if (signal.aborted || this.#phase !== 'listening') return
+        const engine = this.#deps.polish()
+        const raw = this.#deps.applyDictionary(text.trim()).text.trim()
+        if (
+          !engine?.prepare ||
+          raw.length > DICTATION_STREAM.maxSpeculativeChars ||
+          shouldSkipPolish(raw, context.settings.polishingLevel)
+        )
+          return
+        const request = this.#polishRequest(context, raw)
+        if (request)
+          this.#speculation.start(
+            engine,
+            {
+              ...request,
+              onTiming: context.latency.observer('speculative'),
+            },
+            signal,
+          )
+      },
+    })
+    context.latency.mark('capture', 'requested')
     this.#deps.audio.start(settings.micDeviceId)
     this.#deps.machine.startListening(this.#handsFree, selection !== null)
     this.#armStage(TIMEOUTS.captureStartMs + AUDIO.maxUtteranceMs, 'listening')
+    this.#preparePolish(context)
   }
 
   /** Hotkey released. In hands-free mode this is a no-op (VAD finalises). */
@@ -356,7 +403,10 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       // edit on its first silence and then keep dictating over the result. If
       // this hold began in command mode, demote it to plain dictation.
       if (this.#context && this.#context.mode === 'command') {
-        this.#context = { ...this.#context, mode: 'dictate', selection: null }
+        this.#context.mode = 'dictate'
+        this.#context.selection = null
+        this.#speculation.cancel()
+        this.#preparePolish(this.#context)
       }
       this.#deps.machine.startListening(true, false)
       return
@@ -381,6 +431,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     const wasBusy = this.#phase !== 'idle'
     this.#runId += 1
     this.#abort?.abort()
+    this.#releaseWork()
     this.#abort = null
     this.#clearStage()
     this.#buffer.clear()
@@ -423,7 +474,9 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     }
 
     const accepted = this.#buffer.push(frame)
+    this.#context?.latency.frame()
     this.#silence.push(frame)
+    if (accepted && !this.#finishing) this.#incremental?.push(frame)
 
     if (!accepted && this.#buffer.capped) {
       this.#log.info('utterance hit the length cap; finalising')
@@ -447,6 +500,10 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#fail('mic-unavailable', message)
   }
 
+  reportAudioReady(): void {
+    if (this.#phase === 'listening') this.#context?.latency.mark('capture', 'ready')
+  }
+
   /** Release timers and in-flight work. Called on quit. */
   dispose(): void {
     this.cancel()
@@ -468,8 +525,18 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#runId += 1
     const runId = this.#runId
 
+    context.latency.mark('capture', 'release')
     this.#clearStage()
-    this.#deps.audio.stop()
+    if (this.#deps.audio.finish) {
+      try {
+        await this.#deps.audio.finish()
+      } catch {
+        if (this.#runId !== runId) return
+        this.#deps.audio.stop()
+      }
+      if (this.#runId !== runId) return
+    } else this.#deps.audio.stop()
+    context.latency.endCapture()
 
     const pcm = this.#buffer.drain()
     const durationMs = Math.round((pcm.length * 1000) / AUDIO.sampleRate)
@@ -494,7 +561,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       return
     }
 
-    this.#abort = new AbortController()
+    this.#abort ??= new AbortController()
     const { signal } = this.#abort
 
     // -- STT ---------------------------------------------------------------
@@ -506,22 +573,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       transcript = await this.#withTimeout(
         TIMEOUTS.sttMs,
         'transcribing',
-        (async () => {
-          const stt = this.#deps.stt()
-          if (!stt) throw new Error('The speech-to-text engine went away mid-utterance.')
-          return stt.transcribe(trimmed.pcm, {
-            language: context.settings.language,
-            // The dictionary first: it is a standing instruction from the
-            // user, while code context is a guess about whichever file happens
-            // to be open. `buildInitialPrompt` caps by characters, so order is
-            // what decides which survives.
-            vocabulary: [
-              ...this.#deps.dictionary().map((entry) => entry.term),
-              ...context.code.terms,
-            ],
-            signal,
-          })
-        })(),
+        this.#incremental?.finish(pcm) ?? this.#transcribe(context, trimmed.pcm, signal),
       )
     } catch (error) {
       // Superseded by a cancel: that path already reset the machine.
@@ -562,7 +614,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
     if (polishEngine && !shouldSkipPolish(rawText, level) && level !== 'off') {
       const status = polishEngine.status()
-      if (!canPolish(status)) {
+      if (!this.#canUsePolish(polishEngine)) {
         // Silence here is what let a permanent skip pass for a preference:
         // the model reads "Loaded" in the Hub, the text arrives unpolished,
         // and nothing anywhere says the two disagree.
@@ -576,45 +628,38 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         this.#deps.machine.startProcessing('polishing')
         polishModelId = context.settings.polishModelId ?? status.modelId
 
+        const polishStarted = context.latency.elapsed()
         try {
-          const prompt = buildPolishPrompt({
-            level,
-            transcript: rawText,
-            profile: this.#deps.styleFor(context.category),
-            dictionary: this.#deps.dictionary(),
-            extraSpellings: context.code.terms,
-            language: context.settings.language,
-          })
+          const request = this.#polishRequest(context, rawText)!
           const result = await this.#withTimeout(
             TIMEOUTS.polishMs,
             'polishing',
-            polishEngine.polish({
-              systemPrompt: prompt.systemPrompt,
-              examples: prompt.examples,
-              userText: prompt.userText,
-              maxTokens: maxOutputTokens(rawText),
-              signal,
-            }),
+            this.#finalPolish(context, polishEngine, request, signal),
           )
           polishMs = result.durationMs
+          if (this.#runId !== runId) return
 
           // The hallucination guard (PLAN §7.4): a wild length change means the
           // model did something other than edit. Keep the raw transcript.
           const verdict = checkPolishOutput(rawText, result.text)
-          if (verdict.ok) {
+          if (verdict.ok && !result.truncated) {
             polishedText = result.text.trim()
           } else {
-            this.#log.warn(`polish output rejected (${verdict.reason}: ${verdict.detail})`)
+            this.#log.warn('polish output rejected or truncated')
             polishedText = null
           }
         } catch (error) {
           if (this.#runId !== runId) return
+          polishMs = context.latency.elapsed() - polishStarted
+          context.latency.mark('polish', 'failed')
           // A polish failure must not lose the transcript (PLAN §7.4).
           this.#log.warn('polish failed; inserting the raw transcript:', error)
           polishedText = null
         }
       }
     }
+
+    if (this.#runId !== runId) return
 
     // Applied to whichever text is about to be inserted, not just the polished
     // one: "ok." is two words, so it skips polishing entirely (POLISH
@@ -652,6 +697,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
     let injection: InjectionResult
     try {
+      context.latency.mark('paste', 'started')
       injection = await this.#withTimeout(
         TIMEOUTS.insertMs,
         'inserting',
@@ -674,9 +720,9 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       this.#fail(code, injection.error ?? 'Could not insert the text')
       return
     }
+    context.latency.mark('paste', 'completed')
 
     // -- persist -----------------------------------------------------------
-    const totalMs = this.#now() - context.startedAt
     const record: Omit<DictationRecord, 'id'> = {
       ts: context.startedAt,
       rawText,
@@ -687,7 +733,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       durationMs,
       sttModelId: context.sttModelId,
       polishModelId,
-      timings: { sttMs: transcript.durationMs, polishMs, totalMs },
+      timings: context.latency.timings(transcript.durationMs, polishMs),
     }
 
     try {
@@ -702,6 +748,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       this.#log.error('could not persist the history row:', error)
     }
 
+    this.#releaseWork()
     this.#abort = null
     this.#context = null
     this.#phase = 'idle'
@@ -741,7 +788,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
     const polishEngine = this.#deps.polish()
     const status = polishEngine?.status()
-    if (!polishEngine || !canPolish(status)) {
+    if (!polishEngine || !this.#canUsePolish(polishEngine)) {
       this.#fail(
         'polish-failed',
         'Editing a selection needs a polishing model — pick one in the Hub.',
@@ -766,13 +813,17 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       const result = await this.#withTimeout(
         TIMEOUTS.polishMs,
         'polishing',
-        polishEngine.polish({
-          systemPrompt: prompt.systemPrompt,
-          examples: prompt.examples,
-          userText: prompt.userText,
-          maxTokens: maxCommandOutputTokens(selection),
-          signal: abort.signal,
-        }),
+        this.#finalPolish(
+          context,
+          polishEngine,
+          {
+            systemPrompt: prompt.systemPrompt,
+            examples: prompt.examples,
+            userText: prompt.userText,
+            maxTokens: maxCommandOutputTokens(selection),
+          },
+          abort.signal,
+        ),
       )
       polishMs = result.durationMs
       if (this.#runId !== runId) return
@@ -805,6 +856,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
     let injection: InjectionResult
     try {
+      context.latency.mark('paste', 'started')
       injection = await this.#withTimeout(
         TIMEOUTS.insertMs,
         'inserting',
@@ -826,6 +878,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       )
       return
     }
+    context.latency.mark('paste', 'completed')
 
     const record: Omit<DictationRecord, 'id'> = {
       ts: context.startedAt,
@@ -837,7 +890,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       durationMs,
       sttModelId: context.sttModelId,
       polishModelId,
-      timings: { sttMs, polishMs, totalMs: this.#now() - context.startedAt },
+      timings: context.latency.timings(sttMs, polishMs),
     }
     try {
       // No fixes: command mode runs neither the dictionary nor snippets, and
@@ -848,6 +901,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       this.#log.error('could not persist the history row:', error)
     }
 
+    this.#releaseWork()
     this.#abort = null
     this.#context = null
     this.#phase = 'idle'
@@ -861,6 +915,119 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   }
 
   // -- helpers -------------------------------------------------------------
+
+  #transcribe(
+    context: UtteranceContext,
+    pcm: Float32Array,
+    signal: AbortSignal,
+  ): Promise<Transcript> {
+    const observe = context.latency.observer('stt')
+    observe('queued')
+    const run = async (): Promise<Transcript> => {
+      signal.throwIfAborted()
+      if (this.#deps.stt() !== context.sttEngine)
+        throw new Error('The speech model changed during dictation')
+      observe('started')
+      const result = await context.sttEngine.transcribe(pcm, {
+        language: context.settings.language,
+        vocabulary: [...this.#deps.dictionary().map((entry) => entry.term), ...context.code.terms],
+        signal,
+      })
+      observe('completed')
+      return result
+    }
+    const work = this.#deps.runStt ? this.#deps.runStt(run, signal) : run()
+    return work.catch((error: unknown) => {
+      observe(signal.aborted ? 'cancelled' : 'failed')
+      throw error
+    })
+  }
+
+  #polishRequest(context: UtteranceContext, text: string): PolishRequest | null {
+    if (context.mode === 'command' && context.selection) {
+      return {
+        ...buildCommandPrompt({
+          instruction: text,
+          selection: context.selection,
+          language: context.settings.language,
+        }),
+        maxTokens: maxCommandOutputTokens(context.selection),
+      }
+    }
+    const level = context.settings.polishingLevel
+    if (level === 'off') return null
+    return {
+      ...buildPolishPrompt({
+        level,
+        transcript: text,
+        profile: this.#deps.styleFor(context.category),
+        dictionary: this.#deps.dictionary(),
+        extraSpellings: context.code.terms,
+        language: context.settings.language,
+      }),
+      maxTokens: maxOutputTokens(text),
+    }
+  }
+
+  #preparePolish(context: UtteranceContext): void {
+    this.#prepareAbort?.abort()
+    this.#releasePolish?.()
+    this.#releasePolish = null
+    this.#preparedEngine = null
+    const engine = this.#deps.polish()
+    const request = this.#polishRequest(context, '')
+    if (!engine?.prepare || !request || !canPolish(engine.status())) return
+    this.#preparedEngine = engine
+    this.#releasePolish = engine.hold?.() ?? null
+    const abort = new AbortController()
+    this.#prepareAbort = abort
+    const signal = AbortSignal.any([
+      abort.signal,
+      this.#abort!.signal,
+      AbortSignal.timeout(TIMEOUTS.polishMs),
+    ])
+    void engine
+      .prepare({ ...request, signal, onTiming: context.latency.observer('prepare') })
+      .catch(() => {
+        if (!signal.aborted) context.latency.mark('prepare', 'failed')
+      })
+  }
+
+  #canUsePolish(engine: PolishEngine): boolean {
+    return (
+      canPolish(engine.status()) ||
+      (engine === this.#preparedEngine && engine.status().state === 'loading')
+    )
+  }
+
+  async #finalPolish(
+    context: UtteranceContext,
+    engine: PolishEngine,
+    request: PolishRequest,
+    signal: AbortSignal,
+  ) {
+    const candidate = this.#speculation.take(engine, request)
+    if (candidate) {
+      const result = await candidate
+      signal.throwIfAborted()
+      if (result) {
+        context.latency.mark('polish', 'reused')
+        return result
+      }
+    }
+    signal.throwIfAborted()
+    return engine.polish({ ...request, signal, onTiming: context.latency.observer('polish') })
+  }
+
+  #releaseWork(): void {
+    this.#prepareAbort?.abort()
+    this.#prepareAbort = null
+    this.#preparedEngine = null
+    this.#releasePolish?.()
+    this.#releasePolish = null
+    this.#speculation.cancel()
+    this.#incremental = null
+  }
 
   /**
    * Race a stage against its timeout. On timeout the shared abort controller
@@ -996,6 +1163,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   #teardown(): void {
     this.#runId += 1
     this.#abort?.abort()
+    this.#releaseWork()
     this.#abort = null
     this.#clearStage()
     this.#buffer.clear()
@@ -1022,6 +1190,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
 interface UtteranceContext {
   startedAt: number
+  latency: DictationLatency
+  sttEngine: SttEngine
   frontmostBundleId: string | null
   /** The app's display name at hotkey-down; `null` when it could not be read. */
   frontmostAppName: string | null

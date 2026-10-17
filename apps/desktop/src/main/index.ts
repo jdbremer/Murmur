@@ -266,9 +266,19 @@ async function bootstrap(): Promise<void> {
     },
   })
 
+  // Serialize all STT clients. Dictation takes priority at hotkey-down so a
+  // background file or meeting segment cannot enter ahead of its next chunk.
+  const sttQueue = new TranscribeQueue({
+    isBusy: () => {
+      const state = machine.getState().state
+      return state === 'listening' || state === 'processing' || state === 'inserting'
+    },
+  })
+
   const orchestrator = new DictationOrchestrator({
     machine,
     stt: () => engines.stt(),
+    runStt: (work, signal) => sttQueue.submit('interactive', work, signal),
     polish: () => engines.polish(),
     injector,
     audio,
@@ -381,24 +391,6 @@ async function bootstrap(): Promise<void> {
           'Capturing other participants needs macOS 14.2 or Windows; meetings record your microphone.',
         ))
 
-  // One queue in front of the engine. Not an optimisation: whisper-server
-  // serialises internally and the ONNX host does not serialise at all, so
-  // overlapping calls are a correctness problem, not just a slow one.
-  // `listening` is the important one: it starts at hotkey-*down*, seconds
-  // before the transcription request actually arrives, which is exactly the
-  // warning the queue needs to stop handing the engine meeting work.
-  // `inserted` and `error` are terminal display states — holding background
-  // work for those would stall the queue until the next dictation.
-  const sttQueue = new TranscribeQueue({
-    isBusy: () => {
-      const state = machine.getState().state
-      return state === 'listening' || state === 'processing' || state === 'inserting'
-    },
-  })
-
-  // File transcription (PLAN §18.4) shares the queue at background priority,
-  // so a dropped audiobook and a live meeting obey the same rule: neither may
-  // ever add a millisecond to a dictation.
   const transcriber = new FileTranscriber({
     queue: sttQueue,
     stt: () => engines.stt(),

@@ -38,6 +38,7 @@ const FRAME_SAMPLES = 1_600
 export interface CaptureCallbacks {
   /** One 16 kHz mono Float32 frame, as a transferable `ArrayBuffer`. */
   onFrame(pcm: ArrayBuffer, sampleCount: number): void
+  onFlushed?(requestId: number): void
   onStatus(status: AudioCaptureStatus): void
   /** ~30 Hz mic meter, already normalised to the 0..1 the Bar draws. */
   onMeter(level: number, peak: number): void
@@ -110,6 +111,12 @@ export class MicrophoneCapture {
     if (this.#disposed) return
 
     switch (command.action) {
+      case 'flush':
+        if (command.requestId === undefined) return
+        if (this.#worklet)
+          this.#worklet.port.postMessage({ type: 'flush', requestId: command.requestId })
+        else this.#callbacks.onFlushed?.(command.requestId)
+        return
       case 'warm':
       case 'start':
         await this.#open(command.deviceId)
@@ -187,7 +194,12 @@ export class MicrophoneCapture {
           pcm?: ArrayBuffer
           rms?: number
           peak?: number
+          requestId?: number
         } | null
+        if (message?.type === 'flushed' && message.requestId !== undefined) {
+          this.#callbacks.onFlushed?.(message.requestId)
+          return
+        }
         if (message?.type === 'meter') {
           this.#callbacks.onMeter(
             normaliseLevel(message.rms ?? 0),

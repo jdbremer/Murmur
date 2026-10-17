@@ -561,7 +561,8 @@ describe('hands-free (PLAN §5)', () => {
     feed(orchestrator, roomTone(4000))
     expect(orchestrator.phase).toBe('listening')
     expect(orchestrator.handsFree).toBe(true)
-    expect(harness.stt.transcribeCalls).toHaveLength(0)
+    expect(harness.stt.transcribeCalls).toHaveLength(1)
+    expect(harness.insertedText).toHaveLength(0)
 
     // Speaking again after the pause continues the same utterance.
     feed(orchestrator, speechLike(1200))
@@ -570,7 +571,7 @@ describe('hands-free (PLAN §5)', () => {
     // Only the user ends it.
     orchestrator.stopHandsFree()
     await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
-    expect(harness.stt.transcribeCalls).toHaveLength(1)
+    expect(harness.stt.transcribeCalls).toHaveLength(2)
     expectSettledIdle()
   })
 
@@ -744,9 +745,10 @@ describe('buffering', () => {
     for (let index = 0; index < 70; index += 1) orchestrator.pushFrame(chunk)
 
     await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
-    expect(harness.stt.transcribeCalls).toHaveLength(1)
-    const captured = harness.stt.transcribeCalls[0]!
-    expect(captured.length).toBeLessThanOrEqual((AUDIO.maxUtteranceMs / 1000) * AUDIO.sampleRate)
+    expect(harness.stt.transcribeCalls.length).toBeGreaterThanOrEqual(1)
+    for (const captured of harness.stt.transcribeCalls) {
+      expect(captured.length).toBeLessThanOrEqual((AUDIO.maxUtteranceMs / 1000) * AUDIO.sampleRate)
+    }
     expectSettledIdle()
   })
 

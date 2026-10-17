@@ -178,6 +178,16 @@ export const POLISH = {
   shortInputSlackChars: 40,
 } as const
 
+/** Work performed during recording, bounded so slow engines cannot build a backlog. */
+export const DICTATION_STREAM = {
+  silenceMs: 700,
+  minSegmentMs: 1_500,
+  maxSegmentMs: 12_000,
+  overlapMs: 2_000,
+  /** Avoid repeatedly speculating on an unchanged pause. */
+  maxSpeculativeChars: 4_000,
+} as const
+
 export const VAD = {
   /** Analysis window; 20 ms at 16 kHz = 320 samples. */
   frameSamples: 320,

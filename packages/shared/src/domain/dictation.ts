@@ -9,12 +9,48 @@ import { z } from 'zod'
 export const AppCategorySchema = z.enum(['personal', 'work', 'email', 'other'])
 export type AppCategory = z.infer<typeof AppCategorySchema>
 
+export const InferenceMetricsSchema = z.object({
+  cachedTokens: z.number().nonnegative().optional(),
+  inputTokens: z.number().nonnegative().optional(),
+  outputTokens: z.number().nonnegative().optional(),
+  promptMs: z.number().nonnegative().optional(),
+  generationMs: z.number().nonnegative().optional(),
+})
+export type InferenceMetrics = z.infer<typeof InferenceMetricsSchema>
+
+export const LatencyEventSchema = z.object({
+  stage: z.enum(['capture', 'stt', 'prepare', 'speculative', 'polish', 'paste']),
+  event: z.enum([
+    'requested',
+    'ready',
+    'firstFrame',
+    'lastFrame',
+    'release',
+    'queued',
+    'started',
+    'firstToken',
+    'completed',
+    'failed',
+    'cancelled',
+    'reused',
+  ]),
+  /** Monotonic milliseconds relative to dictation begin; never an epoch. */
+  atMs: z.number().nonnegative(),
+  /** Correlates overlapping requests without recording audio or text. */
+  request: z.number().int().nonnegative().optional(),
+  metrics: InferenceMetricsSchema.optional(),
+})
+export type LatencyEvent = z.infer<typeof LatencyEventSchema>
+
 export const DictationTimingsSchema = z.object({
   sttMs: z.number().nonnegative(),
   /** 0 when polishing was skipped or disabled. */
   polishMs: z.number().nonnegative(),
-  /** Hotkey-up → text inserted, the number PLAN §7.3 budgets. */
+  /** Dictation begin → paste posted. Includes speaking time, also in legacy rows. */
   totalMs: z.number().nonnegative(),
+  /** Absent in legacy history. Posting paste does not acknowledge target rendering. */
+  releaseToPasteMs: z.number().nonnegative().optional(),
+  events: z.array(LatencyEventSchema).max(512).optional(),
 })
 export type DictationTimings = z.infer<typeof DictationTimingsSchema>
 
@@ -231,7 +267,8 @@ export const AudioCommandSchema = z.object({
    * macOS captures system audio through a helper process instead and never
    * sends these.
    */
-  action: z.enum(['warm', 'start', 'stop', 'release', 'systemStart', 'systemStop']),
+  action: z.enum(['warm', 'start', 'stop', 'release', 'flush', 'systemStart', 'systemStop']),
+  requestId: z.number().int().nonnegative().optional(),
   /** `MediaDeviceInfo.deviceId`; `null` = system default input. */
   deviceId: z.string().min(1).nullable().default(null),
 })

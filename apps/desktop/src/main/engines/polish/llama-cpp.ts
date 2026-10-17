@@ -23,6 +23,8 @@ import {
 } from '../types'
 import { ChatClient, endpointWarnings } from './client'
 import { unwrapModelOutput, unwrapTranscript } from './prompt'
+import { phraseReuseArgs, serverHelp } from './capabilities'
+import { abortable } from '../abort'
 
 /**
  * The bundled `llama.cpp` server, used for local polishing (PLAN §7.1).
@@ -66,8 +68,12 @@ export class LlamaCppPolishEngine implements PolishEngine {
    * see `gate.ts` for why that has to be preemption rather than a queue.
    */
   readonly #gate = new PriorityGate()
-  /** Set while the idle timer unloaded us, so `polish()` knows to respawn. */
-  #suspended = false
+  #starting: Promise<void> | null = null
+  #stopping: Promise<void> | null = null
+  #lifetime = new AbortController()
+  #epoch = 0
+  #holds = 0
+  #preparing: { key: string; promise: Promise<void>; signal: AbortSignal | undefined } | null = null
 
   constructor(options: LlamaEngineOptions) {
     this.#options = options
@@ -89,26 +95,78 @@ export class LlamaCppPolishEngine implements PolishEngine {
     }
     if (this.#modelId === model.modelId && this.#sidecar?.info().state === 'running') return
 
-    await this.#stopSidecar()
+    await this.unload()
     this.#model = model
     this.#modelId = model.modelId
-    this.#suspended = false
-    await this.#spawn()
+    await this.#ensureReady()
+  }
+
+  hold(): () => void {
+    const epoch = this.#epoch
+    this.#holds++
+    this.#clearIdleTimer()
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (epoch !== this.#epoch) return
+      this.#holds--
+      this.#armIdleTimer()
+    }
+  }
+
+  prepare(request: PolishRequest): Promise<void> {
+    const key = JSON.stringify([request.systemPrompt, request.examples, request.userText])
+    if (this.#preparing?.key === key && !this.#preparing.signal?.aborted)
+      return this.#preparing.promise
+    // Recheck the real slot each recording: Ask, History, or a different profile
+    // may have displaced its prefix. An already-cached prefix costs very little.
+    const promise = this.polish({ ...request, maxTokens: 1 }).then(() => undefined)
+    const preparing = { key, promise, signal: request.signal }
+    this.#preparing = preparing
+    void promise
+      .finally(() => {
+        if (this.#preparing === preparing) this.#preparing = null
+      })
+      .catch(() => undefined)
+    return promise
   }
 
   async polish(request: PolishRequest): Promise<PolishResult> {
     // High priority: this aborts an Ask stream that holds the slot and waits
     // only for its socket to close, so a dictation never queues behind an
     // answer that may still have twenty seconds to run.
-    return this.#gate.run('high', () => this.#polish(request))
+    const started = performance.now()
+    const release = this.hold()
+    const signal = AbortSignal.any([
+      this.#lifetime.signal,
+      request.signal ?? AbortSignal.timeout(60_000),
+    ])
+    request.onTiming?.('queued')
+    try {
+      return await this.#gate.run(
+        request.speculative ? 'low' : 'high',
+        async (leaseSignal) => {
+          request.onTiming?.('started')
+          await abortable(this.#ensureReady(), leaseSignal)
+          leaseSignal.throwIfAborted()
+          request.onTiming?.('ready')
+          const result = await this.#polish({ ...request, signal: leaseSignal })
+          leaseSignal.throwIfAborted()
+          request.onTiming?.('completed', result.metrics)
+          return { ...result, durationMs: performance.now() - started }
+        },
+        signal,
+      )
+    } catch (error) {
+      request.onTiming?.(signal.aborted ? 'cancelled' : 'failed')
+      throw error
+    } finally {
+      release()
+    }
   }
 
   async #polish(request: PolishRequest): Promise<PolishResult> {
-    if (this.#suspended) {
-      this.#log.info('waking after idle unload')
-      await this.#spawn()
-    }
-
     const sidecar = this.#sidecar
     const baseUrl = sidecar?.baseUrl
     const token = sidecar?.token
@@ -116,7 +174,7 @@ export class LlamaCppPolishEngine implements PolishEngine {
       throw new Error(`llama-server is not ready (${this.#status.get().detail || 'not started'})`)
     }
 
-    const started = Date.now()
+    const started = performance.now()
     const client = new ChatClient({
       baseUrl,
       apiKey: token,
@@ -124,11 +182,16 @@ export class LlamaCppPolishEngine implements PolishEngine {
       // The bundled server is loopback by construction; enforcing it in the
       // transport means a corrupted base URL fails instead of leaking a prompt.
       fetchImpl: (url, init) => loopbackFetch(url, init),
+      streamCompletions: true,
     })
     const completion = await client.complete(request)
     const text = unwrapModelOutput(completion.text, unwrapTranscript(request.userText))
-    this.#armIdleTimer()
-    return { text, durationMs: Date.now() - started, truncated: completion.truncated }
+    return {
+      text,
+      durationMs: performance.now() - started,
+      truncated: completion.truncated,
+      ...(completion.metrics ? { metrics: completion.metrics } : {}),
+    }
   }
 
   /**
@@ -142,15 +205,17 @@ export class LlamaCppPolishEngine implements PolishEngine {
    * two apart, and losing it would turn every dictation into a cancelled chat.
    */
   async *streamChat(request: EngineChatRequest): AsyncGenerator<string, EngineChatEnd> {
-    const lease = await this.#gate.acquire('low')
+    const release = this.hold()
+    const signal = AbortSignal.any([request.signal, this.#lifetime.signal])
+    let lease: Awaited<ReturnType<PriorityGate['acquire']>> | undefined
     try {
-      if (request.signal.aborted) throw request.signal.reason ?? new Error('aborted')
+      lease = await this.#gate.acquire('low', signal)
+      signal.throwIfAborted()
       if (lease.signal.aborted) throw lease.signal.reason ?? new Error('preempted')
 
-      if (this.#suspended) {
-        this.#log.info('waking after idle unload')
-        await this.#spawn()
-      }
+      await abortable(this.#ensureReady(), AbortSignal.any([signal, lease.signal]))
+      signal.throwIfAborted()
+      lease.signal.throwIfAborted()
 
       const sidecar = this.#sidecar
       const baseUrl = sidecar?.baseUrl
@@ -170,23 +235,28 @@ export class LlamaCppPolishEngine implements PolishEngine {
         messages: request.messages,
         maxTokens: request.maxTokens,
         thinking: request.thinking ?? false,
-        signal: AbortSignal.any([request.signal, lease.signal]),
+        signal: AbortSignal.any([signal, lease.signal]),
       })
     } finally {
-      lease.release()
+      lease?.release()
       // Ask counts as activity: unloading the model out from under an ongoing
       // conversation would make the next question pay the full reload.
-      this.#armIdleTimer()
+      release()
     }
   }
 
   async unload(): Promise<void> {
+    this.#epoch++
+    this.#lifetime.abort()
+    this.#lifetime = new AbortController()
     this.#gate.drain()
     this.#clearIdleTimer()
-    this.#suspended = false
+    this.#holds = 0
+    this.#preparing = null
     this.#model = null
     this.#modelId = null
     await this.#stopSidecar()
+    await this.#starting?.catch(() => undefined)
     this.#status.set({ state: 'idle', engine: 'llama-cpp', modelId: null })
   }
 
@@ -197,7 +267,26 @@ export class LlamaCppPolishEngine implements PolishEngine {
 
   // -- internals -----------------------------------------------------------
 
+  async #ensureReady(): Promise<void> {
+    if (this.#starting) return this.#starting
+    if (this.#sidecar?.info().state === 'running') return
+    const epoch = this.#epoch
+    const starting = (async () => {
+      await this.#stopping
+      if (epoch !== this.#epoch) return
+      await this.#spawn()
+    })()
+    this.#starting = starting
+    try {
+      await starting
+    } finally {
+      if (this.#starting === starting) this.#starting = null
+      this.#armIdleTimer()
+    }
+  }
+
   async #spawn(): Promise<void> {
+    const epoch = this.#epoch
     const model = this.#model
     if (!model) {
       this.#unavailable('no-model-selected', 'No polish model selected.')
@@ -226,6 +315,12 @@ export class LlamaCppPolishEngine implements PolishEngine {
       )
       return
     }
+
+    const reuseArgs =
+      process.env['MURMUR_NGRAM'] === '1'
+        ? phraseReuseArgs(await serverHelp(binaryPath), model.modelId)
+        : []
+    if (epoch !== this.#epoch) return
 
     this.#status.set({
       state: 'loading',
@@ -257,22 +352,31 @@ export class LlamaCppPolishEngine implements PolishEngine {
         // One utterance at a time; parallel slots would only fragment KV cache.
         '--parallel',
         '1',
-        // Keep the system prompt's KV cache warm between utterances (PLAN §7.3).
+        // Retain the prompt on context overflow; cross-request caching is a server default.
         '--keep',
         '-1',
         '--no-webui',
+        ...reuseArgs,
       ],
     }
 
-    this.#sidecar = new SidecarProcess(
+    const sidecar = new SidecarProcess(
       spec,
-      { onStateChange: (info) => this.#onSidecar(info) },
+      {
+        onStateChange: (info) => {
+          if (epoch === this.#epoch) this.#onSidecar(info)
+        },
+      },
       this.#log,
     )
+    this.#sidecar = sidecar
 
     try {
-      await this.#sidecar.start()
-      this.#suspended = false
+      await sidecar.start()
+      if (epoch !== this.#epoch || this.#sidecar !== sidecar) {
+        await sidecar.stop()
+        return
+      }
       const baseUrl = this.#sidecar.baseUrl ?? ''
       this.#status.set({
         state: 'ready',
@@ -285,12 +389,14 @@ export class LlamaCppPolishEngine implements PolishEngine {
       })
       this.#armIdleTimer()
     } catch (error) {
+      if (epoch !== this.#epoch) return
       this.#unavailable('unknown', error instanceof Error ? error.message : String(error))
     }
   }
 
   #armIdleTimer(): void {
     this.#clearIdleTimer()
+    if (this.#holds > 0 || this.#gate.busy || this.#starting || !this.#sidecar) return
     const delay = this.#options.idleUnloadMs ?? POLISH.idleUnloadMs
     if (delay <= 0) return
     this.#idleTimer = setTimeout(() => {
@@ -306,10 +412,11 @@ export class LlamaCppPolishEngine implements PolishEngine {
 
   /** Release the model's RAM but remember which one to bring back. */
   async #suspend(): Promise<void> {
-    if (!this.#sidecar) return
+    if (!this.#sidecar || this.#holds > 0 || this.#gate.busy || this.#starting) return
+    const epoch = this.#epoch
     this.#log.info(`idle for ${POLISH.idleUnloadMs} ms — unloading to free memory`)
-    this.#suspended = true
     await this.#stopSidecar()
+    if (epoch !== this.#epoch || this.#sidecar) return
     this.#status.set({
       state: 'idle',
       engine: 'llama-cpp',
@@ -321,7 +428,17 @@ export class LlamaCppPolishEngine implements PolishEngine {
   async #stopSidecar(): Promise<void> {
     const sidecar = this.#sidecar
     this.#sidecar = null
-    if (sidecar) await sidecar.stop()
+    if (!sidecar) {
+      await this.#stopping
+      return
+    }
+    const stopping = sidecar.stop()
+    this.#stopping = stopping
+    try {
+      await stopping
+    } finally {
+      if (this.#stopping === stopping) this.#stopping = null
+    }
   }
 
   #onSidecar(info: SidecarInfo): void {

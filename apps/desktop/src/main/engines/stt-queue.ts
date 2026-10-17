@@ -42,6 +42,7 @@ type Job = {
   run: () => Promise<Transcript>
   resolve: (value: Transcript) => void
   reject: (error: unknown) => void
+  cleanup: () => void
 }
 
 export interface TranscribeQueueDeps {
@@ -72,9 +73,27 @@ export class TranscribeQueue {
    *
    * `interactive` jumps ahead of every `background` job already waiting.
    */
-  submit(priority: JobPriority, run: () => Promise<Transcript>): Promise<Transcript> {
+  submit(
+    priority: JobPriority,
+    run: () => Promise<Transcript>,
+    signal?: AbortSignal,
+  ): Promise<Transcript> {
+    if (signal?.aborted) return Promise.reject(signal.reason)
     return new Promise<Transcript>((resolve, reject) => {
-      const job: Job = { priority, run, resolve, reject }
+      const abort = (): void => {
+        const at = this.#pending.indexOf(job)
+        if (at >= 0) this.#pending.splice(at, 1)
+        job.cleanup()
+        reject(signal?.reason ?? new Error('aborted'))
+      }
+      const job: Job = {
+        priority,
+        run,
+        resolve,
+        reject,
+        cleanup: () => signal?.removeEventListener('abort', abort),
+      }
+      signal?.addEventListener('abort', abort, { once: true })
       if (priority === 'interactive') {
         const at = this.#pending.findIndex((queued) => queued.priority === 'background')
         if (at === -1) this.#pending.push(job)
@@ -89,7 +108,10 @@ export class TranscribeQueue {
   /** Fail every queued job. Called when the meeting or the app stops. */
   clear(reason: string): void {
     const queued = this.#pending.splice(0, this.#pending.length)
-    for (const job of queued) job.reject(new Error(reason))
+    for (const job of queued) {
+      job.cleanup()
+      job.reject(new Error(reason))
+    }
     if (this.#wakeTimer) {
       clearTimeout(this.#wakeTimer)
       this.#wakeTimer = null
@@ -102,6 +124,7 @@ export class TranscribeQueue {
     if (!job) return
 
     this.#running = true
+    job.cleanup()
     try {
       job.resolve(await job.run())
     } catch (error) {

@@ -1,6 +1,7 @@
 import { POLISH, TIMEOUTS } from '../../config'
 import { isLoopbackHost, isPrivateHost, type FetchLike } from '../../net/fetch'
-import type { PolishRequest } from '../types'
+import type { InferenceObserver, PolishRequest } from '../types'
+import type { InferenceMetrics } from '@murmur/shared'
 
 /**
  * The OpenAI-compatible chat client used by *both* polish backends (PLAN §7.1).
@@ -39,11 +40,14 @@ export interface ChatClientOptions {
    * Required so that no call site gets a network path by accident.
    */
   fetchImpl: FetchLike
+  /** Local server: collect SSE internally to measure first token without partial paste. */
+  streamCompletions?: boolean
 }
 
 interface ChatCompletionResponse {
   choices?: { message?: { content?: string }; finish_reason?: string }[]
   error?: { message?: string }
+  timings?: Record<string, unknown>
 }
 
 interface ChatStreamChunk {
@@ -56,6 +60,7 @@ interface ChatStreamChunk {
    */
   choices?: { delta?: { content?: string }; finish_reason?: string | null }[]
   error?: { message?: string }
+  timings?: Record<string, unknown>
 }
 
 /**
@@ -90,6 +95,7 @@ export interface ChatCompletion {
    * selection destroys its tail.
    */
   truncated: boolean
+  metrics?: InferenceMetrics
 }
 
 export type EndpointClass = 'loopback' | 'private' | 'public'
@@ -160,13 +166,25 @@ export class ChatClient {
   }
 
   /**
-   * One non-streaming completion.
-   *
-   * Non-streaming on purpose: the output is a sentence or two and the Bar shows
-   * a shimmer, not partial text, in v1 (PLAN §2.1). Streaming arrives with the
-   * M5 latency work.
+   * One complete answer. Local SSE stays internal so first-token timing is
+   * observable while callers still receive only a finished, validated response.
    */
   async complete(request: PolishRequest): Promise<ChatCompletion> {
+    if (this.#options.streamCompletions) {
+      const stream = this.stream({
+        messages: toChatMessages(request),
+        maxTokens: request.maxTokens,
+        signal: request.signal ?? AbortSignal.timeout(TIMEOUTS.sidecarRequestMs),
+        strict: true,
+        ...(request.onTiming ? { onTiming: request.onTiming } : {}),
+      })
+      let text = ''
+      for (;;) {
+        const chunk = await stream.next()
+        if (chunk.done) return { text, ...chunk.value }
+        text += chunk.value
+      }
+    }
     const url = `${this.#options.baseUrl.replace(/\/$/, '')}/v1/chat/completions`
     const headers: Record<string, string> = { 'content-type': 'application/json' }
     if (this.#options.apiKey) headers['authorization'] = `Bearer ${this.#options.apiKey}`
@@ -200,7 +218,11 @@ export class ChatClient {
     if (typeof content !== 'string') {
       throw new Error('Polish endpoint returned no message content')
     }
-    return { text: content, truncated: choice?.finish_reason === 'length' }
+    return {
+      text: content,
+      truncated: choice?.finish_reason === 'length',
+      ...(payload.timings ? { metrics: readMetrics(payload.timings) } : {}),
+    }
   }
 
   /**
@@ -244,6 +266,13 @@ export class ChatClient {
     const utf8 = new TextDecoder()
     const reader = response.body.getReader()
     let truncated = false
+    let finished = false
+    let firstToken = true
+    let metrics: InferenceMetrics | undefined
+    const end = (): ChatStreamEnd => {
+      if (request.strict && !finished) throw new Error('Polish stream ended before completion')
+      return { truncated, ...(metrics ? { metrics } : {}) }
+    }
 
     try {
       for (;;) {
@@ -252,22 +281,29 @@ export class ChatClient {
         // `stream: true` on the TextDecoder, so a multi-byte character split
         // across two network reads is held rather than emitted as U+FFFD.
         for (const payload of decoder.push(utf8.decode(value, { stream: true }))) {
-          if (payload === '[DONE]') return { truncated }
+          if (payload === '[DONE]') return end()
 
           let chunk: ChatStreamChunk
           try {
             chunk = JSON.parse(payload) as ChatStreamChunk
           } catch {
+            if (request.strict) throw new Error('Polish stream contained an invalid frame')
             // A malformed frame mid-stream is not worth destroying an
             // in-progress answer over; the next one is usually fine.
             continue
           }
 
           if (chunk.error?.message) throw new Error(`Chat endpoint error: ${chunk.error.message}`)
+          if (chunk.timings) metrics = readMetrics(chunk.timings)
           const choice = chunk.choices?.[0]
           if (choice?.finish_reason === 'length') truncated = true
+          if (choice?.finish_reason) finished = true
           const text = choice?.delta?.content
-          if (text) yield text
+          if (text) {
+            if (firstToken) request.onTiming?.('firstToken')
+            firstToken = false
+            yield text
+          }
         }
       }
     } finally {
@@ -275,10 +311,15 @@ export class ChatClient {
       // once, which matters here more than usual: llama-server runs with
       // `--parallel 1`, so a socket we have stopped reading is a slot the next
       // dictation cannot have.
+      try {
+        await reader.cancel()
+      } catch {
+        /* already aborted */
+      }
       reader.releaseLock()
     }
 
-    return { truncated }
+    return end()
   }
 }
 
@@ -297,10 +338,31 @@ export interface ChatStreamRequest {
    */
   thinking?: boolean
   signal: AbortSignal
+  onTiming?: InferenceObserver
+  strict?: boolean
 }
 
 export interface ChatStreamEnd {
   truncated: boolean
+  metrics?: InferenceMetrics
+}
+
+function readMetrics(raw: Record<string, unknown>): InferenceMetrics {
+  const metrics: InferenceMetrics = {}
+  const fields = {
+    cachedTokens: 'cache_n',
+    inputTokens: 'prompt_n',
+    outputTokens: 'predicted_n',
+    promptMs: 'prompt_ms',
+    generationMs: 'predicted_ms',
+  } as const
+  for (const [key, field] of Object.entries(fields)) {
+    const value = raw[field]
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      metrics[key as keyof InferenceMetrics] = value
+    }
+  }
+  return metrics
 }
 
 /**
