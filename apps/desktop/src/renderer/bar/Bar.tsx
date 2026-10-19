@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type {
+  Appearance,
   AudioDevice,
   BarCorner,
   BarStyle,
   BarVisibility,
   DictationEvent,
   HotkeyKey,
+  PillLook,
 } from '@murmur/shared'
 
 import { useReducedMotion } from '../hooks/useReducedMotion'
@@ -75,6 +77,10 @@ export function Bar(): React.JSX.Element | null {
   const visibilityRef = useRef<BarVisibility>('showWhileDictating')
   const [style, setStyle] = useState<BarStyle>('pill')
   const [corner, setCorner] = useState<BarCorner>('bottomLeft')
+  /** What the pill is drawn as (settings: pillLook). */
+  const [look, setLook] = useState<PillLook>('island')
+  const [appearance, setAppearance] = useState<Appearance>('system')
+  useScheme(appearance)
   /** Brighten the light for a beat as listening starts (settings: barFlourish). */
   const [flourishEnabled, setFlourishEnabled] = useState(true)
   const [hovered, setHovered] = useState(false)
@@ -143,6 +149,8 @@ export function Bar(): React.JSX.Element | null {
       barVisibility: BarVisibility
       barStyle: BarStyle
       barCorner: BarCorner
+      pillLook: PillLook
+      appearance: Appearance
       barFlourish: boolean
       micDeviceId: string | null
       hotkey: { key: HotkeyKey }
@@ -151,6 +159,8 @@ export function Bar(): React.JSX.Element | null {
       setVisibility(settings.barVisibility)
       setStyle(settings.barStyle)
       setCorner(settings.barCorner)
+      setLook(settings.pillLook)
+      setAppearance(settings.appearance)
       setFlourishEnabled(settings.barFlourish)
       setMicDeviceId(settings.micDeviceId)
       setHotkeyKey(settings.hotkey.key)
@@ -187,7 +197,7 @@ export function Bar(): React.JSX.Element | null {
   }, [menuOpen])
 
   const showCluster = hovered || menuOpen
-  const visual = useMemo(() => describePill(event, recording), [event, recording])
+  const visual = useMemo(() => describePill(event, recording, look), [event, recording, look])
   // Hover deliberately does not grow the orb: the cluster is the hover
   // response for both shapes, and two answers to one gesture is one too many.
   const nubVisual = useMemo(() => describeNub(event, false, recording), [event, recording])
@@ -198,6 +208,14 @@ export function Bar(): React.JSX.Element | null {
   // first real dictation finds its GPU pipelines already compiled.
   const [warming, setWarming] = useState(true)
   const onWarmedUp = useCallback(() => setWarming(false), [])
+  // A new look is a new set of drawings, each compiling its own GPU pipelines
+  // on first use — so switching looks rehearses again, exactly as launch
+  // does. Main lends the window for it if it is hidden (index.ts).
+  const [rehearsedLook, setRehearsedLook] = useState(look)
+  if (look !== rehearsedLook) {
+    setRehearsedLook(look)
+    setWarming(true)
+  }
   // Main hides the window it lent for the rehearsal as soon as this lands, and
   // a hidden window shows its last drawn frame again when it is next ordered
   // in. Reported straight away, the hide landed 5–50 ms before the away frame
@@ -514,7 +532,14 @@ export function Bar(): React.JSX.Element | null {
       style={{ paddingBottom: PILL.floor }}
     >
       {warming ? (
-        <Warmup style="pill" corner={corner} reducedMotion={reducedMotion} onDone={onWarmedUp} />
+        <Warmup
+          key={look}
+          style="pill"
+          look={look}
+          corner={corner}
+          reducedMotion={reducedMotion}
+          onDone={onWarmedUp}
+        />
       ) : null}
 
       {menuOpen ? (
@@ -552,6 +577,9 @@ export function Bar(): React.JSX.Element | null {
           than swapped so neither reflows the other on the way in or out. */}
       <div className="relative flex items-end justify-center" style={{ height: cluster.height }}>
         <Capsule
+          // One engine per look: its canvas and layers are built for that
+          // drawing, so a new look is a fresh mount, not a mutation.
+          key={look}
           visual={visual}
           state={event.state}
           levelRef={levelRef}
@@ -589,11 +617,14 @@ const RESTING: DictationEvent = { state: 'idle' }
  */
 function Warmup({
   style,
+  look = 'island',
   corner,
   reducedMotion,
   onDone,
 }: {
   style: BarStyle
+  /** The pill look to rehearse; ignored by the corner orb. */
+  look?: PillLook
   corner: BarCorner
   reducedMotion: boolean
   onDone: () => void
@@ -615,7 +646,7 @@ function Warmup({
   }, [steps, onDone])
 
   const event = (index === null ? null : steps[index]?.event) ?? RESTING
-  const visual = useMemo(() => describePill(event), [event])
+  const visual = useMemo(() => describePill(event, false, look), [event, look])
   const nubVisual = useMemo(() => describeNub(event), [event])
   if (index === null) return null
 
@@ -1002,6 +1033,29 @@ function hits(element: HTMLElement | null, x: number, y: number, slack = 4): boo
     y >= rect.top - slack &&
     y <= rect.bottom + slack
   )
+}
+
+/**
+ * Stamp the resolved colour scheme on `<html data-scheme>` for bar.css and
+ * the Ribbon's canvas.
+ *
+ * Murmur's own Appearance setting wins, and the OS decides only under
+ * System — as in the Hub (`useAppearance` in hub/App.tsx). Measured, this
+ * window's `prefers-color-scheme` stays on the OS value even when main sets
+ * `nativeTheme.themeSource`, so a pill keyed on the media query alone
+ * ignored the setting altogether.
+ */
+function useScheme(appearance: Appearance): void {
+  useEffect(() => {
+    const query = window.matchMedia?.('(prefers-color-scheme: dark)')
+    const apply = (): void => {
+      const dark = appearance === 'dark' || (appearance === 'system' && (query?.matches ?? true))
+      document.documentElement.dataset['scheme'] = dark ? 'dark' : 'light'
+    }
+    apply()
+    query?.addEventListener('change', apply)
+    return () => query?.removeEventListener('change', apply)
+  }, [appearance])
 }
 
 function noop(): void {

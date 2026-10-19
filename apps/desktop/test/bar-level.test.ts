@@ -6,10 +6,12 @@ import {
   LevelEnvelope,
   rayAngle,
   rayReach,
+  ribbonOffset,
   rippleRise,
   spectrumHeight,
+  tickPoints,
 } from '../src/renderer/bar/level'
-import { NUB, PILL } from '../src/renderer/bar/visual'
+import { NUB, PILL, PILL_LOOKS, RIBBON } from '../src/renderer/bar/visual'
 
 describe('LevelEnvelope', () => {
   it('starts silent', () => {
@@ -143,6 +145,61 @@ describe('rippleRise — the transcribing ripple', () => {
     }
     const start = 1000 / PILL.rippleHz / 4 + 1_000 / PILL.rippleHz
     expect(crest(start + 120)).toBeGreaterThan(crest(start))
+  })
+})
+
+describe("ribbonOffset — the Ribbon look's waves", () => {
+  it('is exactly flat with no amplitude, whatever the clock says', () => {
+    for (const wave of RIBBON.waves) {
+      for (const t of [0, 0.4, 7.7]) {
+        for (let u = 0; u <= 1; u += 0.1) expect(ribbonOffset(wave, u, t, 0)).toBe(0)
+      }
+    }
+  })
+
+  it('stays inside its amplitude, and vanishes at both ends', () => {
+    for (const wave of RIBBON.waves) {
+      for (let u = 0; u <= 1; u += 0.02) {
+        expect(Math.abs(ribbonOffset(wave, u, 1.3, 8))).toBeLessThanOrEqual(8 * wave.weight + 1e-9)
+      }
+      expect(Math.abs(ribbonOffset(wave, 0, 1.3, 8))).toBeLessThan(0.05)
+      expect(Math.abs(ribbonOffset(wave, 1, 1.3, 8))).toBeLessThan(0.05)
+    }
+  })
+
+  it('keeps every wave inside the capsule at full voice', () => {
+    const peak = RIBBON.restAmplitude + RIBBON.voiceAmplitude
+    for (const wave of RIBBON.waves)
+      expect(peak * wave.weight).toBeLessThan(PILL_LOOKS.ribbon.height / 2)
+  })
+
+  it('moves: the same wave is somewhere else a moment later', () => {
+    const wave = RIBBON.waves[0]!
+    expect(ribbonOffset(wave, 0.5, 0, 6)).not.toBeCloseTo(ribbonOffset(wave, 0.5, 0.3, 6), 3)
+  })
+})
+
+describe('tickPoints — the thread bending into the ✓', () => {
+  it('starts as a straight thread `half` either side', () => {
+    expect(tickPoints(0, 50)).toEqual([
+      [-50, 0],
+      [-0, 0],
+      [50, -0],
+    ])
+  })
+
+  it('ends as a small tick: down to the elbow, then up and further right', () => {
+    const [start, elbow, end] = tickPoints(1, 50)
+    expect(elbow![1]).toBeGreaterThan(start![1])
+    expect(end![1]).toBeLessThan(start![1])
+    expect(end![0] - elbow![0]).toBeGreaterThan(elbow![0] - start![0])
+    // Small enough to sit in the 24 px capsule.
+    for (const [, y] of [start!, elbow!, end!]) expect(Math.abs(y)).toBeLessThan(6)
+  })
+
+  it('clamps its progress', () => {
+    expect(tickPoints(-1, 40)).toEqual(tickPoints(0, 40))
+    expect(tickPoints(2, 40)).toEqual(tickPoints(1, 40))
   })
 })
 

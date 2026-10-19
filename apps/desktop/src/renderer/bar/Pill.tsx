@@ -1,19 +1,28 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 
-import type { DictationEvent } from '@murmur/shared'
+import type { DictationEvent, PillLook } from '@murmur/shared'
 
-import { LevelEnvelope, rippleRise, spectrumHeight } from './level'
+import { LevelEnvelope, ribbonOffset, rippleRise, spectrumHeight, tickPoints } from './level'
 import { Spring } from './spring'
-import { formatElapsed, PILL, PILL_COLOR, PILL_IRIDESCENCE, type PillVisual } from './visual'
+import {
+  formatElapsed,
+  LOOK_LIGHT,
+  PILL,
+  PILL_COLOR,
+  PILL_LOOKS,
+  RIBBON,
+  type PillVisual,
+} from './visual'
 
 /**
- * The pill itself — the Island (PLAN §2.1; geometry and reasoning in
- * {@link PILL}).
+ * The pill itself, in whichever look the user picked (PLAN §2.1; geometry
+ * and reasoning in {@link PILL} and {@link PILL_LOOKS}).
  *
- * React renders the *structure*: which glyph, which word, which tone. Every
- * per-frame value — the capsule's size, the shake, the bloom's brightness, the
- * spectrum — is written by {@link PillEngine} straight onto the DOM from one
- * `requestAnimationFrame` loop. Two reasons, both learned on this surface:
+ * React renders the *structure*: which glyph, which word, which tone, which
+ * layers a look needs. Every per-frame value — the capsule's size, the shake,
+ * the bloom's brightness, the bars or the ribbons — is written by
+ * {@link PillEngine} straight onto the DOM from one `requestAnimationFrame`
+ * loop. Two reasons, both learned on this surface:
  *
  *  - A 30 Hz level through React state would re-render the tree for something
  *    only a canvas can see.
@@ -21,8 +30,10 @@ import { formatElapsed, PILL, PILL_COLOR, PILL_IRIDESCENCE, type PillVisual } fr
  *    re-render would write the *target* back and snap the morph.
  *
  * The loop only runs while something is moving. At rest — springs settled,
- * nothing lit, no spectrum — no frame is scheduled at all, and the resting
- * sliver costs nothing.
+ * nothing lit, nothing drawn — no frame is scheduled at all, in any look.
+ *
+ * Switching looks remounts this component (Bar.tsx keys it by look), so an
+ * engine only ever draws one look and its canvas is sized for it once.
  */
 export interface CapsuleProps {
   visual: PillVisual
@@ -56,6 +67,7 @@ export function Capsule({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const timerRef = useRef<HTMLSpanElement | null>(null)
   const rimRef = useRef<HTMLSpanElement | null>(null)
+  const coreRef = useRef<HTMLSpanElement | null>(null)
 
   // The label and glyph outlive their state by a beat, so they fade and fold
   // away with the capsule instead of blanking on the frame the state changes.
@@ -70,7 +82,7 @@ export function Capsule({
     const canvas = canvasRef.current
     const rim = rimRef.current
     if (!pill || !bloom || !canvas || !rim) return
-    engine.attach({ pill, bloom, canvas, rim, timer: timerRef.current })
+    engine.attach({ pill, bloom, canvas, rim, timer: timerRef.current, core: coreRef.current })
     return () => engine.detach()
   }, [engine, pillRef])
 
@@ -78,9 +90,10 @@ export function Capsule({
     engine.update(visual, reducedMotion, flourish)
   }, [engine, visual, reducedMotion, flourish])
 
-  const { shape } = visual
+  const { shape, look } = visual
+  const light = LOOK_LIGHT[look]
   return (
-    <div className="pill-anchor" data-faded={faded ? 'true' : undefined}>
+    <div className="pill-anchor" data-look={look} data-faded={faded ? 'true' : undefined}>
       {/* The bloom: the rim's light falling on the desktop behind the pill. */}
       <span
         ref={bloomRef}
@@ -88,7 +101,7 @@ export function Capsule({
         className="pill-bloom"
         data-tone={visual.tone ?? undefined}
       >
-        <span className="pill-bloom-iri" style={{ background: PILL_IRIDESCENCE }} />
+        <span className="pill-bloom-iri" style={light ? { background: light } : undefined} />
         <span className="pill-bloom-tint" />
       </span>
 
@@ -105,11 +118,35 @@ export function Capsule({
         aria-label={rehearsal ? undefined : visual.ariaLabel}
         className="pill"
       >
+        {/* Glow: a soft wash of the light *inside* the glass, swelling with
+            the voice, and a sheen that runs through it while polishing. */}
+        {look === 'glow' ? (
+          <>
+            <span
+              ref={coreRef}
+              aria-hidden="true"
+              className="pill-core"
+              style={{ background: GLOW_CORE }}
+            />
+            <span aria-hidden="true" className="pill-sweep" />
+          </>
+        ) : null}
+
         <span ref={rimRef} aria-hidden="true" className="pill-rim">
-          <span className="pill-rim-iri" style={{ background: PILL_IRIDESCENCE }} />
+          <span className="pill-rim-iri" style={light ? { background: light } : undefined} />
+          {look === 'glow' ? <span className="pill-rim-comet" /> : null}
         </span>
 
         <canvas ref={canvasRef} aria-hidden="true" className="pill-canvas" />
+
+        {/* The Lantern at rest: two eyes in the dark. Still — the resting
+            pill never moves, in any look. */}
+        {look === 'lantern' ? (
+          <span aria-hidden="true" className="pill-eyes">
+            <span />
+            <span />
+          </span>
+        ) : null}
 
         <span aria-hidden="true" className="pill-badge">
           <Glyph kind="lock" on={visual.badge === 'handsFree'} colour={PILL_COLOR.handsFree} />
@@ -127,7 +164,8 @@ export function Capsule({
 
         <span aria-hidden="true" className="pill-row">
           <span className="pill-slot" data-empty={visual.glyph ? undefined : 'true'}>
-            <Glyph kind="sparkle" on={visual.glyph === 'sparkle'} colour={PILL_COLOR.ink} />
+            <Glyph kind="sparkle" on={visual.glyph === 'sparkle'} colour="var(--pill-ink, #fff)" />
+            <Glyph kind="moon" on={visual.glyph === 'moon'} colour={LANTERN_MOON} />
             <Glyph kind="pen" on={visual.glyph === 'pen'} colour={PILL_COLOR.command} />
             <Glyph kind="warning" on={visual.glyph === 'warning'} colour={PILL_COLOR.error} />
           </span>
@@ -156,7 +194,12 @@ export function Capsule({
   )
 }
 
-export type GlyphKind = 'lock' | 'pen' | 'sparkle' | 'warning'
+/** The Glow's interior wash — the rim's colours, laid flat and masked soft. */
+const GLOW_CORE = 'linear-gradient(90deg, #4f8cff, #9a6bff 40%, #ff5fb0 70%, #ffb34f)'
+/** The Lantern's moon: candle-yellow against the black. */
+const LANTERN_MOON = '#ffc46b'
+
+export type GlyphKind = 'lock' | 'pen' | 'sparkle' | 'moon' | 'warning'
 
 const GLYPH_PATHS: Record<GlyphKind, React.ReactNode> = {
   // Latched: the key is up and the mic stays open.
@@ -175,6 +218,14 @@ const GLYPH_PATHS: Record<GlyphKind, React.ReactNode> = {
   sparkle: (
     <path
       d="M12 3.2c.55 4.4 3.4 7.25 7.8 7.8-4.4.55-7.25 3.4-7.8 7.8-.55-4.4-3.4-7.25-7.8-7.8 4.4-.55 7.25-3.4 7.8-7.8z"
+      fill="currentColor"
+      stroke="none"
+    />
+  ),
+  // A crescent: the Lantern's polishing step happens by moonlight.
+  moon: (
+    <path
+      d="M15.8 3.6a8.6 8.6 0 1 0 4.6 13.9A7 7 0 0 1 15.8 3.6z"
       fill="currentColor"
       stroke="none"
     />
@@ -220,6 +271,8 @@ interface EngineElements {
   canvas: HTMLCanvasElement
   rim: HTMLSpanElement
   timer: HTMLSpanElement | null
+  /** The Glow's interior wash; null in the other looks. */
+  core: HTMLSpanElement | null
 }
 
 interface BarState {
@@ -244,8 +297,28 @@ export const DORMANT_OPACITY = 0.002
 /** How long the light keeps turning after it goes out — its fade, plus a beat. */
 export const LIGHT_LINGER_MS = 450
 
+/** The Glow's comet: one bright band round the rim, once a second-odd. */
+const COMET_TURN_MS = 1150
+
+/** The Lantern's bars: candle-yellow at the centre, pumpkin at the ends. */
+const LANTERN_BAR_INNER = '#ffc46b'
+const LANTERN_BAR_OUTER = '#ff7a1a'
+/** The Lantern's ripple: witch-purple dots. */
+const LANTERN_RIPPLE = '#b98cff'
+
 /**
- * Everything that moves, moved imperatively. One instance per mounted pill.
+ * A candle's flicker, 0.8..1: three incommensurate sines, so it never visibly
+ * repeats. Pure and clock-injected (`t` in seconds).
+ */
+function candle(t: number): number {
+  const wobble =
+    Math.sin(t * 7.3) * 0.5 + Math.sin(t * 13.1 + 1.7) * 0.3 + Math.sin(t * 3.7 + 0.4) * 0.2
+  return 0.9 + 0.1 * wobble
+}
+
+/**
+ * Everything that moves, moved imperatively. One instance per mounted pill,
+ * and so per look.
  *
  * Not a React component and not pure — it touches the DOM and the clock — so
  * the arithmetic it leans on lives in `spring.ts`, `level.ts` and `visual.ts`,
@@ -253,10 +326,14 @@ export const LIGHT_LINGER_MS = 450
  * `cue-player.ts`.
  */
 class PillEngine {
+  readonly #look: PillLook
   readonly #width: Spring
   readonly #height: Spring
   readonly #shake = new Spring(0, PILL.shake)
   readonly #glow = new Spring(0, PILL.glow)
+  /** Ribbon: how tall the waves stand, how far the thread has gathered, how far it has bent into the ✓. */
+  readonly #amplitude = new Spring(0, RIBBON.amplitudeSpring)
+  readonly #tick = new Spring(0, RIBBON.tickSpring)
   readonly #envelope = new LevelEnvelope()
   readonly #levelRef: React.RefObject<number>
   readonly #bars: BarState[] = Array.from({ length: PILL.bars }, () => ({
@@ -270,47 +347,57 @@ class PillEngine {
   #reduced = false
   #elements: EngineElements | null = null
   #context: CanvasRenderingContext2D | null = null
+  #canvasWidth: number
   #spins: Animation[] = []
+  #comet: Animation | null = null
   #spinTimer: ReturnType<typeof setTimeout> | null = null
   #frame = 0
   #last = 0
   #reducedClock = 0
-  /** When the current spectrum / ripple began, in rAF time (0 = not yet). */
+  /** When the current shape began, in rAF time (0 = not yet). */
   #since = 0
   #listenStarted = 0
   #timerText = ''
+  /** Ribbon: the canvas has nothing on it, so a still frame needs no redraw. */
+  #ribbonBlank = true
 
   constructor(visual: PillVisual, levelRef: React.RefObject<number>) {
     this.#visual = visual
+    this.#look = visual.look
     this.#levelRef = levelRef
     this.#width = new Spring(visual.width, PILL.morph)
     this.#height = new Spring(visual.height, PILL.morph)
+    this.#canvasWidth = visual.look === 'ribbon' ? PILL_LOOKS.ribbon.width : PILL.canvasWidth
   }
 
   attach(elements: EngineElements): void {
     this.#elements = elements
     const { canvas } = elements
+    const width = this.#canvasWidth
+    const height = PILL_LOOKS[this.#look].height
     const ratio = Math.min(3, Math.max(1, window.devicePixelRatio || 1))
-    canvas.width = Math.round(PILL.canvasWidth * ratio)
-    canvas.height = Math.round(PILL.height * ratio)
-    canvas.style.width = `${PILL.canvasWidth}px`
-    canvas.style.height = `${PILL.height}px`
-    canvas.style.margin = `${-PILL.height / 2}px 0 0 ${-PILL.canvasWidth / 2}px`
+    canvas.width = Math.round(width * ratio)
+    canvas.height = Math.round(height * ratio)
+    canvas.style.width = `${width}px`
+    canvas.style.height = `${height}px`
+    canvas.style.margin = `${-height / 2}px 0 0 ${-width / 2}px`
     this.#context = canvas.getContext('2d')
     this.#context?.scale(ratio, ratio)
 
     // The light turns on the compositor: a transform animation on a layer
     // that was rasterised once. Started paused; `#light` plays it.
-    const turn = (element: Element | null, ms: number): Animation | null =>
+    const turn = (element: Element | null | undefined, ms: number): Animation | null =>
       element?.animate([{ transform: 'rotate(0turn)' }, { transform: 'rotate(1turn)' }], {
         duration: ms,
         iterations: Infinity,
       }) ?? null
     this.#spins = [
-      turn(elements.rim.firstElementChild, PILL.rimTurnMs),
+      turn(elements.rim.querySelector('.pill-rim-iri'), PILL.rimTurnMs),
       turn(elements.bloom.firstElementChild, PILL.bloomTurnMs),
     ].filter((animation): animation is Animation => animation !== null)
+    this.#comet = turn(elements.rim.querySelector('.pill-rim-comet'), COMET_TURN_MS)
     for (const spin of this.#spins) spin.pause()
+    this.#comet?.pause()
 
     this.#paint(true)
     this.#light()
@@ -323,7 +410,9 @@ class PillEngine {
     this.#last = 0
     if (this.#spinTimer) clearTimeout(this.#spinTimer)
     for (const spin of this.#spins) spin.cancel()
+    this.#comet?.cancel()
     this.#spins = []
+    this.#comet = null
     this.#elements = null
     this.#context = null
   }
@@ -345,13 +434,23 @@ class PillEngine {
     if (visual.shape === 'message' && previous.shape !== 'message' && !reduced) {
       this.#shake.kick(PILL.shakeKick)
     }
+    this.#tick.to(visual.shape === 'check' ? 1 : 0)
     if (reduced) {
       this.#width.snap()
       this.#height.snap()
       this.#shake.snap(0)
+      this.#tick.snap()
     }
     this.#light()
     this.#wake()
+  }
+
+  /** Whether the edge light is on: the listening light, or the Glow's working light. */
+  #rimOn(): boolean {
+    const { shape, lit } = this.#visual
+    if (LOOK_LIGHT[this.#look] === null) return false
+    if (this.#look === 'glow') return shape === 'spectrum' || shape === 'ripple' || shape === 'step'
+    return lit
   }
 
   /** Play the rim and bloom while lit; stop them once their fade has finished. */
@@ -360,9 +459,23 @@ class PillEngine {
     this.#spinTimer = null
     const elements = this.#elements
     if (!elements) return
-    const lit = this.#visual.lit
-    elements.rim.style.opacity = lit ? '1' : String(DORMANT_OPACITY)
-    if (lit && !this.#reduced) {
+    const on = this.#rimOn()
+    const { shape } = this.#visual
+    elements.rim.style.opacity = on ? '1' : String(DORMANT_OPACITY)
+
+    if (this.#look === 'glow') {
+      // Transcribing: the colour dims, and one comet runs round the rim.
+      // Polishing: the colour turns faster, and the sheen runs (bar.css).
+      const iri = elements.rim.querySelector<HTMLElement>('.pill-rim-iri')
+      const comet = elements.rim.querySelector<HTMLElement>('.pill-rim-comet')
+      if (iri) iri.style.opacity = shape === 'ripple' ? '0.32' : '1'
+      if (comet) comet.style.opacity = shape === 'ripple' ? '1' : String(DORMANT_OPACITY)
+      this.#spins[0]?.updatePlaybackRate(shape === 'step' ? 2.6 : 1)
+      if (shape === 'ripple' && !this.#reduced) this.#comet?.play()
+      else this.#comet?.pause()
+    }
+
+    if (on && !this.#reduced) {
       for (const spin of this.#spins) spin.play()
       return
     }
@@ -370,16 +483,17 @@ class PillEngine {
     this.#spinTimer = setTimeout(
       () => {
         for (const spin of this.#spins) spin.pause()
+        this.#comet?.pause()
       },
-      lit ? 0 : LIGHT_LINGER_MS,
+      on ? 0 : LIGHT_LINGER_MS,
     )
   }
 
   #wake(): void {
-    if (!this.#frame && this.#elements) this.#frame = requestAnimationFrame(this.#tick)
+    if (!this.#frame && this.#elements) this.#frame = requestAnimationFrame(this.#step)
   }
 
-  readonly #tick = (now: number): void => {
+  readonly #step = (now: number): void => {
     this.#frame = 0
     const dt = this.#last === 0 ? 1 / 60 : Math.min(0.064, (now - this.#last) / 1000)
     this.#last = now
@@ -396,10 +510,31 @@ class PillEngine {
 
     const moving = this.#paint(draw, dt, now)
     if (moving) {
-      this.#frame = requestAnimationFrame(this.#tick)
+      this.#frame = requestAnimationFrame(this.#step)
     } else {
       // At rest. The next state change wakes the loop again.
       this.#last = 0
+    }
+  }
+
+  /** The bloom's brightness target for this look and state. */
+  #glowTarget(level: number, now: number): number {
+    const { shape, tone, lit } = this.#visual
+    if (tone) return 1
+    switch (this.#look) {
+      case 'ribbon':
+        return 0
+      case 'glow':
+        if (shape === 'spectrum') return this.#reduced ? 0.5 : 0.32 + 0.68 * level
+        if (shape === 'step') return 0.5
+        if (shape === 'ripple') return 0.22
+        return 0
+      case 'lantern':
+        if (!lit) return 0
+        return this.#reduced ? 0.5 : (0.36 + 0.55 * level) * candle(now / 1000)
+      case 'island':
+        if (!lit) return 0
+        return this.#reduced ? 0.45 : 0.3 + 0.55 * level
     }
   }
 
@@ -422,19 +557,20 @@ class PillEngine {
 
     // The light. Lit: a floor, and the voice on top. A ✓ or an error: the
     // tint layer runs its own curve in CSS, so the bloom just opens for it.
-    const glowTarget = visual.lit
-      ? this.#reduced
-        ? 0.45
-        : 0.3 + 0.55 * level
-      : visual.tone
-        ? 1
-        : 0
+    const glowTarget = this.#glowTarget(level, now)
     this.#glow.to(glowTarget)
     const glow = this.#reduced ? (this.#glow.snap(glowTarget), glowTarget) : this.#glow.step(dt)
     const sx = (width + PILL.bloomSpreadX) / PILL.bloomDisc
     const sy = ((height + PILL.bloomSpreadY) / PILL.bloomDisc) * (1 + 0.3 * level)
     bloom.style.opacity = Math.min(1, Math.max(DORMANT_OPACITY, glow)).toFixed(3)
     bloom.style.transform = `translate(${shake.toFixed(2)}px, ${(-height / 2).toFixed(2)}px) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`
+
+    if (elements.core) {
+      const on = visual.shape === 'spectrum'
+      const core = on ? (this.#reduced ? 0.6 : 0.25 + 0.75 * level) : DORMANT_OPACITY
+      elements.core.style.opacity = core.toFixed(3)
+      elements.core.style.transform = `scaleX(${(0.45 + 0.55 * (on ? level : 0)).toFixed(3)})`
+    }
 
     if (visual.timer && elements.timer) {
       const text = formatElapsed(now - this.#listenStarted)
@@ -444,31 +580,54 @@ class PillEngine {
       }
     }
 
-    const barsMoving = draw ? this.#drawBars(level, dt, now) : true
+    let drawingMoving = false
+    if (draw) {
+      if (this.#look === 'island' || this.#look === 'lantern') {
+        drawingMoving = this.#drawBars(level, dt, now)
+      } else if (this.#look === 'ribbon') {
+        drawingMoving = this.#drawRibbon(level, dt, now)
+      }
+    } else {
+      drawingMoving = true
+    }
+
     const springsMoving = !(
       this.#width.settled &&
       this.#height.settled &&
       this.#shake.settled &&
       this.#glow.settled
     )
-    const live = visual.shape === 'spectrum' || visual.shape === 'ripple' || visual.timer
-    return springsMoving || barsMoving || live
+    const live =
+      visual.shape === 'spectrum' ||
+      visual.shape === 'ripple' ||
+      visual.timer ||
+      (this.#look === 'ribbon' && visual.shape === 'step')
+    return springsMoving || drawingMoving || live
   }
 
-  /** The spectrum / ripple. Returns whether any bar is still on its way somewhere. */
+  /** The Island's and the Lantern's bars. Returns whether any is still on its way. */
   #drawBars(level: number, dt: number, now: number): boolean {
     const context = this.#context
     if (!context) return false
     const { shape } = this.#visual
     const count = this.#bars.length
     const span = count * PILL.barWidth + (count - 1) * PILL.barGap
-    const left = (PILL.canvasWidth - span) / 2
+    const left = (this.#canvasWidth - span) / 2
     const middle = PILL.height / 2
     const ms = dt * 1000
+    const lantern = this.#look === 'lantern'
     let moving = false
 
-    context.clearRect(0, 0, PILL.canvasWidth, PILL.height)
-    context.fillStyle = PILL_COLOR.ink
+    context.clearRect(0, 0, this.#canvasWidth, PILL.height)
+    if (lantern && shape === 'spectrum') {
+      const flame = context.createLinearGradient(left, 0, left + span, 0)
+      flame.addColorStop(0, LANTERN_BAR_OUTER)
+      flame.addColorStop(0.5, LANTERN_BAR_INNER)
+      flame.addColorStop(1, LANTERN_BAR_OUTER)
+      context.fillStyle = flame
+    } else {
+      context.fillStyle = lantern ? LANTERN_RIPPLE : PILL_COLOR.ink
+    }
     this.#bars.forEach((bar, index) => {
       let target: number = PILL.barMin
       let alpha = 0
@@ -512,5 +671,111 @@ class PillEngine {
     })
     context.globalAlpha = 1
     return moving
+  }
+
+  /**
+   * The Ribbon: three coloured waves that swell with the voice, gathered into
+   * one thread while transcribing (a bead of light running along it), low and
+   * pastel while polishing, and the thread bent into the ✓. Returns whether
+   * anything on it is still moving.
+   */
+  #drawRibbon(level: number, dt: number, now: number): boolean {
+    const context = this.#context
+    if (!context) return false
+    const { shape } = this.#visual
+    const width = this.#canvasWidth
+    const height = PILL_LOOKS.ribbon.height
+    const middle = height / 2
+    // The scheme Bar.tsx resolved from the Appearance setting (useScheme).
+    const light = document.documentElement.dataset['scheme'] === 'light'
+
+    const amplitudeTarget =
+      shape === 'spectrum'
+        ? RIBBON.restAmplitude + RIBBON.voiceAmplitude * Math.pow(level, 0.8)
+        : shape === 'step'
+          ? RIBBON.polishAmplitude
+          : 0
+    this.#amplitude.to(amplitudeTarget)
+    if (this.#reduced) this.#amplitude.snap(amplitudeTarget)
+    const amplitude = this.#amplitude.step(dt)
+    const tick = this.#tick.step(dt)
+    // No thread behind a word: polishing and errors are read, not watched.
+    const threadOn = shape === 'spectrum' || shape === 'ripple' || shape === 'check'
+    const t = this.#reduced ? 0 : now / 1000
+    // A badge or a timer takes the capsule's ends, so the waves and the
+    // thread draw in from them rather than running underneath.
+    const crowded = this.#visual.badge !== null || this.#visual.timer
+    const inset = crowded ? RIBBON.crowdedInset : RIBBON.inset
+    const threadHalf = crowded ? RIBBON.crowdedThreadHalf : RIBBON.threadHalf
+
+    if (!threadOn && amplitude < 0.05 && this.#ribbonBlank) return false
+    context.clearRect(0, 0, width, height)
+    this.#ribbonBlank = !threadOn && amplitude < 0.05
+
+    if (amplitude > 0.05) {
+      context.globalCompositeOperation = light ? 'source-over' : 'lighter'
+      const pastel = shape === 'step'
+      const span = width - inset * 2
+      for (const ribbon of RIBBON.waves) {
+        const colour = light ? ribbon.light : ribbon.dark
+        const alpha = (light ? 0.42 : 0.62) * (pastel ? 0.7 : 1)
+        const gradient = context.createLinearGradient(inset, 0, inset + span, 0)
+        gradient.addColorStop(0, `rgba(${colour},0)`)
+        gradient.addColorStop(0.5, `rgba(${colour},${alpha})`)
+        gradient.addColorStop(1, `rgba(${colour},0)`)
+        context.fillStyle = gradient
+        context.beginPath()
+        context.moveTo(inset, middle)
+        for (let k = 0; k <= RIBBON.samples; k += 1) {
+          const u = k / RIBBON.samples
+          const y = ribbonOffset(ribbon, u, t * (pastel ? 0.5 : 1), amplitude)
+          context.lineTo(inset + span * u, middle + y)
+        }
+        context.lineTo(inset + span, middle)
+        context.closePath()
+        context.fill()
+      }
+      context.globalCompositeOperation = 'source-over'
+    }
+
+    if (threadOn) {
+      const ink = light ? '28,26,23' : '255,255,255'
+      const green = '48,209,88'
+      const done = tick > 0.5
+      const colour = done ? green : ink
+      const points = tickPoints(tick, threadHalf)
+      const centre = width / 2
+      const gradient = context.createLinearGradient(centre - threadHalf, 0, centre + threadHalf, 0)
+      const alpha = shape === 'spectrum' ? 0.75 : 0.9
+      gradient.addColorStop(0, `rgba(${colour},${done ? 1 : 0})`)
+      gradient.addColorStop(0.2, `rgba(${colour},${alpha})`)
+      gradient.addColorStop(0.8, `rgba(${colour},${alpha})`)
+      gradient.addColorStop(1, `rgba(${colour},${done ? 1 : 0})`)
+      context.strokeStyle = gradient
+      context.lineWidth = 1.3 + 1.1 * tick
+      context.lineCap = 'round'
+      context.lineJoin = 'round'
+      context.beginPath()
+      points.forEach(([x, y], index) => {
+        if (index === 0) context.moveTo(centre + x, middle + y)
+        else context.lineTo(centre + x, middle + y)
+      })
+      context.stroke()
+
+      // Transcribing: a bead of light runs along the thread.
+      if (shape === 'ripple' && !this.#reduced) {
+        const p = ((now - this.#since) / RIBBON.beadMs) % 1
+        const eased = p < 0.5 ? 4 * p ** 3 : 1 - (-2 * p + 2) ** 3 / 2
+        const x = centre - threadHalf + 2 * threadHalf * eased
+        const bead = context.createRadialGradient(x, middle, 0, x, middle, 14)
+        const beadColour = light ? '63,134,255' : '160,225,255'
+        bead.addColorStop(0, `rgba(${beadColour},.95)`)
+        bead.addColorStop(1, `rgba(${beadColour},0)`)
+        context.fillStyle = bead
+        context.fillRect(x - 14, middle - 7, 28, 14)
+      }
+    }
+
+    return !this.#amplitude.settled || !this.#tick.settled
   }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { DICTATION_ERROR_LABEL, type DictationEvent } from '@murmur/shared'
+import { DICTATION_ERROR_LABEL, PillLookSchema, type DictationEvent } from '@murmur/shared'
 
 import {
   BAR,
@@ -15,7 +15,10 @@ import {
   isBarVisible,
   messageWidth,
   NUB,
+  LOOK_LIGHT,
   PILL,
+  PILL_LOOKS,
+  RIBBON,
   WARMUP,
   warmupSequence,
 } from '../src/renderer/bar/visual'
@@ -36,6 +39,8 @@ const processing: DictationEvent = {
   stage: 'transcribing',
   command: false,
 }
+const LOOKS = PillLookSchema.options
+
 const polishing: DictationEvent = {
   state: 'processing',
   stage: 'polishing',
@@ -182,6 +187,89 @@ describe('describePill', () => {
     ]) {
       expect(describePill(event).ariaLabel).toBe(describeNub(event).ariaLabel)
     }
+  })
+})
+
+describe('describePill — the looks', () => {
+  const every: DictationEvent[] = [
+    { state: 'idle' },
+    listening,
+    { ...listening, handsFree: true },
+    { ...listening, command: true },
+    processing,
+    polishing,
+    { state: 'inserting' },
+    inserted,
+    failed,
+  ]
+
+  it('defaults to the Island', () => {
+    expect(describePill(listening).look).toBe('island')
+    expect(describePill(listening)).toEqual(describePill(listening, false, 'island'))
+  })
+
+  it('draws every state in every look, with the same shapes and the same words', () => {
+    // The looks are drawings of one state machine: what a state *is* — its
+    // shape, badge, timer, tone, and what VoiceOver says — never changes
+    // with the look.
+    for (const event of every) {
+      const island = describePill(event, false, 'island')
+      for (const look of LOOKS) {
+        const visual = describePill(event, false, look)
+        expect(visual.look).toBe(look)
+        expect(visual.shape).toBe(island.shape)
+        expect(visual.badge).toBe(island.badge)
+        expect(visual.timer).toBe(island.timer)
+        expect(visual.tone).toBe(island.tone)
+        expect(visual.lit).toBe(island.lit)
+        expect(visual.ariaLabel).toBe(island.ariaLabel)
+        expect(visual.announce).toBe(island.announce)
+      }
+    }
+  })
+
+  it("sizes each look's working states to that look, and holds that size", () => {
+    for (const look of LOOKS) {
+      for (const event of [listening, processing, polishing, { state: 'inserting' } as const]) {
+        const visual = describePill(event, false, look)
+        expect(visual.width).toBe(PILL_LOOKS[look].width)
+        expect(visual.height).toBe(PILL_LOOKS[look].height)
+      }
+      const check = describePill(inserted, false, look)
+      expect(check.width).toBe(PILL_LOOKS[look].checkWidth)
+      expect(check.height).toBe(PILL_LOOKS[look].checkHeight)
+      expect(describePill(failed, false, look).height).toBe(PILL_LOOKS[look].height)
+    }
+  })
+
+  it('rests at the same still sliver in every look', () => {
+    for (const look of LOOKS) {
+      const visual = describePill({ state: 'idle' }, false, look)
+      expect(visual.width).toBe(PILL.restWidth)
+      expect(visual.height).toBe(PILL.restHeight)
+    }
+  })
+
+  it('brews by moonlight in the Lantern', () => {
+    const visual = describePill(polishing, false, 'lantern')
+    expect(visual.label).toBe('Brewing')
+    expect(visual.glyph).toBe('moon')
+    // The Halloween word is decoration; assistive tech still hears the truth.
+    expect(visual.ariaLabel).toContain('Polishing')
+  })
+
+  it('names an edit "Editing" in every look', () => {
+    for (const look of LOOKS) {
+      expect(describePill({ ...processing, command: true }, false, look).label).toBe('Editing')
+    }
+  })
+
+  it('gives every look but the Ribbon an edge light', () => {
+    expect(LOOK_LIGHT.ribbon).toBeNull()
+    for (const look of ['island', 'glow', 'lantern'] as const) {
+      expect(LOOK_LIGHT[look]).toMatch(/^conic-gradient/)
+    }
+    expect(LOOK_LIGHT.lantern).not.toBe(LOOK_LIGHT.island)
   })
 })
 
@@ -353,14 +441,47 @@ describe('the spec numbers themselves', () => {
   })
 
   it('fits the spectrum between the badge and the timer', () => {
-    // Badge: 11 px inset + 14 px glyph. Timer: 12 px inset + ~28 px of
-    // "0:00". The spectrum (shifted 6 px towards the badge while the timer
-    // shows, see bar.css) must clear both with a gap.
+    // Badge: 9 px inset + 12 px glyph. Timer: 10 px inset + ~25 px of
+    // "0:00" at 10.5 px. The spectrum (shifted towards the badge while the
+    // timer shows, see bar.css) must clear both with a gap.
     const span = PILL.bars * PILL.barWidth + (PILL.bars - 1) * PILL.barGap
     const half = PILL.width / 2
-    expect(half - 6 - span / 2).toBeGreaterThan(11 + 14 + 4)
-    expect(half + 6 - span / 2).toBeGreaterThan(12 + 28 + 4)
+    expect(half - PILL.timerShift - span / 2).toBeGreaterThan(9 + 12 + 4)
+    expect(half + PILL.timerShift - span / 2).toBeGreaterThan(10 + 25 + 4)
     expect(span).toBeLessThanOrEqual(PILL.canvasWidth)
+  })
+
+  it('is smaller while dictating than the first Island', () => {
+    // The first cut was 144 × 28, and read as too much capsule while
+    // dictating. Every look's working size is now well under it.
+    for (const look of LOOKS) {
+      expect(PILL_LOOKS[look].width).toBeLessThanOrEqual(124)
+      expect(PILL_LOOKS[look].height).toBeLessThanOrEqual(24)
+    }
+    expect(PILL.width * PILL.height).toBeLessThan(144 * 28 * 0.7)
+  })
+
+  it("keeps the Ribbon's thread clear of the badge and the timer", () => {
+    // Canvas is the capsule's width; the thread is centred, then shifted
+    // towards the badge with the timer, exactly like the Island's bars.
+    const centre = PILL_LOOKS.ribbon.width / 2 - PILL.timerShift
+    expect(centre - RIBBON.crowdedThreadHalf).toBeGreaterThan(9 + 12 + 4)
+    expect(centre + RIBBON.crowdedThreadHalf).toBeLessThan(PILL_LOOKS.ribbon.width - 10 - 25 - 4)
+    // And the waves, which fade to nothing at their own ends, start clear of
+    // both marks too.
+    expect(RIBBON.crowdedInset - PILL.timerShift).toBeGreaterThan(9 + 12)
+    expect(PILL_LOOKS.ribbon.width - RIBBON.crowdedInset - PILL.timerShift).toBeLessThan(
+      PILL_LOOKS.ribbon.width - 10 - 25,
+    )
+  })
+
+  it('fits every look inside the hover row and the rim disc', () => {
+    for (const look of LOOKS) {
+      const size = PILL_LOOKS[look]
+      expect(size.height).toBeLessThanOrEqual(CLUSTER.chipSize)
+      expect(size.checkHeight).toBeLessThanOrEqual(CLUSTER.chipSize)
+      expect(PILL.rimDisc).toBeGreaterThanOrEqual(Math.hypot(size.width, size.height))
+    }
   })
 
   it('keeps the tallest bar clear of the rim', () => {
@@ -387,10 +508,6 @@ describe('the spec numbers themselves', () => {
     // the light off in a line.
     const reachBelowCentre = (PILL.height + PILL.bloomSpreadY) / 2
     expect(PILL.floor + PILL.height / 2).toBeGreaterThanOrEqual(reachBelowCentre * 0.85)
-  })
-
-  it('turns the rim disc wide enough to cover the lit capsule', () => {
-    expect(PILL.rimDisc).toBeGreaterThanOrEqual(Math.hypot(PILL.width, PILL.height))
   })
 
   it('fits the ✓ circle and the working pill inside the hover row', () => {

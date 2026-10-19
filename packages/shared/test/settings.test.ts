@@ -27,6 +27,7 @@ describe('SettingsSchema', () => {
       barVisibility: 'always',
       barStyle: 'pill',
       barCorner: 'bottomLeft',
+      pillLook: 'island',
       barFlourish: true,
       sttModelId: null,
       polishModelId: null,

@@ -1,4 +1,4 @@
-import { NUB, PILL } from './visual'
+import { NUB, PILL, type RibbonWave } from './visual'
 
 /**
  * Turning a 30 Hz amplitude stream into a 60 fps waveform (PLAN §2.1).
@@ -131,6 +131,41 @@ export function rayAngle(index: number, count: number = NUB.rays): number {
   const t = count <= 1 ? 0.5 : index / (count - 1)
   const degrees = NUB.spanStartDegrees + (NUB.spanEndDegrees - NUB.spanStartDegrees) * t
   return (degrees * Math.PI) / 180
+}
+
+/**
+ * One Ribbon wave's vertical offset at `u` (0..1 along the capsule), in px.
+ *
+ * A sine under a bell, `(4 / (4 + x⁴))⁴` over x ∈ [−2, 2]: full in the
+ * middle, effectively zero at both ends, so the wave emerges from the glass
+ * instead of being clipped by it. `amplitude` 0 is exactly flat. Pure and
+ * clock-injected (`t` in seconds).
+ */
+export function ribbonOffset(wave: RibbonWave, u: number, t: number, amplitude: number): number {
+  if (!(amplitude > 0)) return 0
+  const x = -2 + 4 * Math.min(1, Math.max(0, u))
+  const bell = (4 / (4 + x ** 4)) ** 4
+  return (
+    amplitude *
+    wave.weight *
+    bell *
+    Math.sin(wave.frequency * x * Math.PI * 1.4 + t * wave.speed + wave.phase)
+  )
+}
+
+/**
+ * The Ribbon's thread bending into the ✓: three points, relative to the
+ * capsule's centre, from a straight line `half` px either side (progress 0)
+ * to a small tick (progress 1). The middle point is the tick's elbow.
+ */
+export function tickPoints(progress: number, half: number): Array<[number, number]> {
+  const p = Math.min(1, Math.max(0, progress))
+  const reach = half * (1 - p)
+  return [
+    [-reach - 5.5 * p, 0.5 * p],
+    [-1.8 * p, 4.1 * p],
+    [reach + 6.2 * p, -4.1 * p],
+  ]
 }
 
 function clamp01(value: number): number {

@@ -238,6 +238,25 @@ export type BarVisibility = z.infer<typeof BarVisibilitySchema>
 export const BarStyleSchema = z.enum(['pill', 'corner'])
 export type BarStyle = z.infer<typeof BarStyleSchema>
 
+/**
+ * What the pill is drawn as — its material and its light. The geometry, the
+ * states and the words are the same in every look; only the drawing differs.
+ *
+ * - `island`: true black in both appearances, a spectrum of bars, an
+ *   iridescent rim and desktop bloom only while listening. The default.
+ * - `glow`: smoked glass that follows the appearance, almost empty inside;
+ *   the edge light is the whole message (a comet while transcribing, a sheen
+ *   while polishing).
+ * - `ribbon`: Siri-style coloured ribbons inside the capsule, gathered into a
+ *   thread while transcribing that bends into the ✓.
+ * - `lantern`: the Island for October — pumpkin and witch-purple light that
+ *   flickers like a candle, and a pair of eyes in the dark at rest.
+ *
+ * Ignored by the corner orb.
+ */
+export const PillLookSchema = z.enum(['island', 'glow', 'ribbon', 'lantern'])
+export type PillLook = z.infer<typeof PillLookSchema>
+
 /** Which corner the `corner` style peeks out of. Ignored by the pill. */
 export const BarCornerSchema = z.enum(['bottomLeft', 'bottomRight'])
 export type BarCorner = z.infer<typeof BarCornerSchema>
@@ -378,6 +397,7 @@ const settingsFields = {
   barVisibility: BarVisibilitySchema,
   barStyle: BarStyleSchema,
   barCorner: BarCornerSchema,
+  pillLook: PillLookSchema,
   /**
    * The flourish that marks the two moments the user cannot see for
    * themselves: a ring blooming outward when dictation starts and collapsing
@@ -469,6 +489,7 @@ export const SettingsSchema = z.object({
   barVisibility: settingsFields.barVisibility.default('always'),
   barStyle: settingsFields.barStyle.default('pill'),
   barCorner: settingsFields.barCorner.default('bottomLeft'),
+  pillLook: settingsFields.pillLook.default('island'),
   barFlourish: settingsFields.barFlourish.default(true),
   sttModelId: settingsFields.sttModelId.default(null),
   polishModelId: settingsFields.polishModelId.default(null),

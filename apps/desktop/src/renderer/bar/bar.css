@@ -272,6 +272,15 @@ body {
  */
 
 .pill-anchor {
+  /*
+   * The ink every look writes with. White on the black looks; the glass
+   * looks swap it for near-black in light mode (below), so one set of rules
+   * draws the words, the timer and the shimmer in all four.
+   */
+  --pill-ink: #fff;
+  --pill-ink-soft: rgba(255, 255, 255, 0.64);
+  --pill-shimmer-dim: rgba(255, 255, 255, 0.5);
+  --pill-shimmer-hi: #fff;
   position: relative;
   display: flex;
   align-items: center;
@@ -314,13 +323,11 @@ body {
  * blur, not forty — the old pill's wide shadow was measured as a grey haze
  * around the capsule on white.
  */
-@media (prefers-color-scheme: light) {
-  .pill {
-    box-shadow:
-      inset 0 0 0 0.5px rgba(255, 255, 255, 0.1),
-      0 1px 2px rgba(0, 0, 0, 0.24),
-      0 3px 10px rgba(0, 0, 0, 0.14);
-  }
+:root[data-scheme='light'] .pill {
+  box-shadow:
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.1),
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    0 3px 10px rgba(0, 0, 0, 0.14);
 }
 
 /*
@@ -450,7 +457,16 @@ body {
  * capsule — otherwise its last bar crowds the seconds.
  */
 .pill[data-timer='true'] .pill-canvas {
-  transform: translateX(-6px);
+  /* PILL.timerShift */
+  transform: translateX(-5px);
+}
+
+/* The pill is smaller than the orb, so its marks are too. */
+.pill .pill-glyph,
+.pill .pill-slot,
+.pill .pill-badge {
+  width: 12px;
+  height: 12px;
 }
 
 /* Glyphs: grow in from 60 % with a little spring, fade out flat. */
@@ -494,27 +510,27 @@ body {
 /* Hands-free / command mark, pinned to the leading edge. */
 .pill-badge {
   position: absolute;
-  left: 11px;
+  left: 9px;
   top: 50%;
   width: 14px;
   height: 14px;
-  margin-top: -7px;
+  margin-top: -6px;
   pointer-events: none;
 }
 
 .pill-timer {
   position: absolute;
-  right: 12px;
+  right: 10px;
   top: 50%;
   margin-top: -6px;
   font:
-    600 11px/12px -apple-system,
+    600 10.5px/12px -apple-system,
     BlinkMacSystemFont,
     'SF Pro Text',
     sans-serif;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
-  color: rgba(255, 255, 255, 0.62);
+  color: var(--pill-ink-soft, rgba(255, 255, 255, 0.62));
   opacity: 0;
   transition: opacity 200ms ease-out;
 }
@@ -524,7 +540,7 @@ body {
 }
 
 .pill[data-recording='true'] .pill-timer {
-  right: 24px;
+  right: 21px;
 }
 
 /* A glyph and a word, centred together: "✦ Polishing", "⚠ Didn't catch that". */
@@ -534,7 +550,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   white-space: nowrap;
   pointer-events: none;
 }
@@ -548,12 +564,12 @@ body {
 
 .pill-label {
   font:
-    600 12.5px/1 -apple-system,
+    600 12px/1 -apple-system,
     BlinkMacSystemFont,
     'SF Pro Text',
     sans-serif;
   letter-spacing: -0.01em;
-  color: rgba(255, 255, 255, 0.66);
+  color: var(--pill-ink-soft, rgba(255, 255, 255, 0.66));
   opacity: 0;
   transform: translateY(3px);
   transition:
@@ -568,16 +584,16 @@ body {
 
 /* An error has to be read, so it gets the full white. */
 .pill[data-shape='message'] .pill-label {
-  color: rgba(255, 255, 255, 0.94);
+  color: var(--pill-ink, rgba(255, 255, 255, 0.94));
 }
 
 /* The step's word shimmers while the work is under way. */
 .pill-label[data-shimmer='true'] {
   background: linear-gradient(
       90deg,
-      rgba(255, 255, 255, 0.5) 0 34%,
-      #fff 50%,
-      rgba(255, 255, 255, 0.5) 66% 100%
+      var(--pill-shimmer-dim, rgba(255, 255, 255, 0.5)) 0 34%,
+      var(--pill-shimmer-hi, #fff) 50%,
+      var(--pill-shimmer-dim, rgba(255, 255, 255, 0.5)) 66% 100%
     )
     0 0 / 250% 100%;
   -webkit-background-clip: text;
@@ -651,6 +667,245 @@ body {
 }
 
 /*
+ * ---------------------------------------------------------------------------
+ * The other looks (settings: pillLook). The Island above is the default and
+ * the base; each look below swaps the material and the light, never the
+ * geometry rules, the states or the words.
+ * ---------------------------------------------------------------------------
+ */
+
+/* The pill's ✓ is a touch smaller than the orb's: its circle is 26 px. */
+.pill .pill-check {
+  width: 15px;
+  height: 15px;
+  margin: -7.5px 0 0 -7.5px;
+}
+
+/* --- Glow: smoked glass that follows the appearance ---------------------- */
+
+.pill-anchor[data-look='glow'] {
+  --glass: rgba(24, 24, 30, 0.82);
+  --glass-edge: rgba(255, 255, 255, 0.14);
+  --glass-top: rgba(255, 255, 255, 0.1);
+}
+
+:root[data-scheme='light'] .pill-anchor[data-look='glow'],
+:root[data-scheme='light'] .pill-anchor[data-look='ribbon'] {
+  --pill-ink: #1c1a17;
+  --pill-ink-soft: rgba(28, 26, 23, 0.62);
+  --pill-shimmer-dim: rgba(28, 26, 23, 0.42);
+  --pill-shimmer-hi: #1c1a17;
+}
+
+:root[data-scheme='light'] .pill-anchor[data-look='glow'] {
+  /* A white comet vanishes on white glass; on light it runs blue. */
+  --comet-head: #2f6bff;
+  --comet-tail: rgba(47, 107, 255, 0.3);
+  --glass: rgba(255, 255, 255, 0.86);
+  --glass-edge: rgba(0, 0, 0, 0.1);
+  --glass-top: rgba(255, 255, 255, 0.9);
+}
+
+.pill-anchor[data-look='glow'] .pill {
+  color: var(--pill-ink);
+  background: var(--glass);
+  box-shadow:
+    inset 0 0 0 0.5px var(--glass-edge),
+    inset 0 1px 0 var(--glass-top),
+    0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
+/* The Glow's light stays on through the work, so its rim is a touch wider. */
+.pill-anchor[data-look='glow'] .pill-rim {
+  padding: 1.5px;
+}
+
+/* One bright band, turning round the rim while it transcribes. */
+.pill-rim-comet {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 140px;
+  height: 140px;
+  margin: -70px 0 0 -70px;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0 250deg,
+    var(--comet-tail, rgba(120, 200, 255, 0.25)) 300deg,
+    var(--comet-head, #fff) 352deg,
+    transparent 360deg
+  );
+  transition: opacity 300ms ease-out;
+}
+
+.pill-rim-iri {
+  transition: opacity 300ms ease-out;
+}
+
+/*
+ * The Glow's interior: the rim's colours laid flat behind the glass and
+ * masked soft, swelling with the voice. Fixed size; the engine writes only
+ * its opacity and a horizontal scale.
+ */
+.pill-core {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 96px;
+  height: 30px;
+  margin: -15px 0 0 -48px;
+  border-radius: 50%;
+  opacity: 0.002;
+  pointer-events: none;
+  -webkit-mask-image: radial-gradient(closest-side, #000 30%, transparent 100%);
+  mask-image: radial-gradient(closest-side, #000 30%, transparent 100%);
+}
+
+/* Polishing: a sheen of the same colours runs through the glass. */
+.pill-sweep {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 40px;
+  margin-left: -20px;
+  opacity: 0.002;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(160, 140, 255, 0.55),
+    rgba(255, 140, 200, 0.55),
+    transparent
+  );
+  transition: opacity 300ms ease-out;
+  /* Parked until polishing: a paused animation schedules no frames. */
+  animation: pill-sweep 1.25s cubic-bezier(0.45, 0, 0.55, 1) infinite paused;
+}
+
+.pill[data-shape='step'] .pill-sweep {
+  opacity: 1;
+  animation-play-state: running;
+}
+
+@keyframes pill-sweep {
+  from {
+    transform: translateX(-80px);
+  }
+  to {
+    transform: translateX(80px);
+  }
+}
+
+/* The Glow's ✓ keeps the capsule a short lozenge: the check sits in glass. */
+.pill-anchor[data-look='glow'] .pill-check {
+  stroke: #30d158;
+}
+
+/* --- Ribbon: Siri's waves in a capsule ----------------------------------- */
+
+.pill-anchor[data-look='ribbon'] .pill {
+  color: var(--pill-ink);
+  background: #07070c;
+  box-shadow:
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+:root[data-scheme='light'] .pill-anchor[data-look='ribbon'] .pill {
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow:
+    inset 0 0 0 0.5px rgba(0, 0, 0, 0.1),
+    inset 0 1px 0 #fff,
+    0 1px 2px rgba(0, 0, 0, 0.14),
+    0 4px 14px rgba(0, 0, 0, 0.08);
+}
+
+/* The thread *is* the ✓ in this look (Pill.tsx draws it), so no glyph. */
+.pill-anchor[data-look='ribbon'] .pill-check {
+  display: none;
+}
+
+/* Polishing: the waves drop back behind the word. */
+.pill-anchor[data-look='ribbon'] .pill-canvas {
+  transition:
+    opacity 260ms ease-out,
+    transform 380ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.pill-anchor[data-look='ribbon'] .pill[data-shape='step'] .pill-canvas {
+  opacity: 0.45;
+}
+
+/* --- Lantern: the Island for October ------------------------------------- */
+
+.pill-anchor[data-look='lantern'] {
+  --pill-ink: #ffe2bd;
+  --pill-ink-soft: rgba(255, 200, 140, 0.8);
+  --pill-shimmer-dim: rgba(255, 170, 90, 0.55);
+  --pill-shimmer-hi: #ffe2bd;
+}
+
+/* Warm black, edged in a faint ember instead of the Island's white hairline. */
+.pill-anchor[data-look='lantern'] .pill {
+  background: #0b0607;
+  box-shadow:
+    inset 0 0 0 0.5px rgba(255, 140, 60, 0.3),
+    0 1px 1px rgba(0, 0, 0, 0.3);
+}
+
+:root[data-scheme='light'] .pill-anchor[data-look='lantern'] .pill {
+  box-shadow:
+    inset 0 0 0 0.5px rgba(255, 140, 60, 0.22),
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    0 3px 10px rgba(0, 0, 0, 0.14);
+}
+
+/* Slime green, not Apple green. */
+.pill-anchor[data-look='lantern'] .pill-check {
+  stroke: #7cff4f;
+}
+
+.pill-anchor[data-look='lantern'] .pill-bloom[data-tone='success'] .pill-bloom-tint {
+  background: #7cff4f;
+}
+
+/*
+ * Two eyes in the dark, only while it rests. Static: the resting pill never
+ * moves, in any look. They fade out as the capsule opens.
+ */
+.pill-eyes {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease-out;
+}
+
+.pill-eyes span {
+  width: 4px;
+  height: 2.5px;
+  border-radius: 50% 50% 40% 40%;
+  background: #ff8a2a;
+  box-shadow: 0 0 4px rgba(255, 138, 42, 0.9);
+}
+
+.pill[data-shape='rest'] .pill-eyes {
+  opacity: 1;
+}
+
+/* A recording light takes the eyes' place. */
+.pill[data-shape='rest'][data-recording='true'] .pill-eyes {
+  opacity: 0;
+}
+
+/*
  * ===========================================================================
  * The corner orb — the Island bent round a corner (Nub.tsx, NUB in visual.ts)
  * ===========================================================================
@@ -692,16 +947,14 @@ body {
 }
 
 /* Light: the pill's contact shadow, seating the black on a white window. */
-@media (prefers-color-scheme: light) {
-  .nub-orb {
-    box-shadow:
-      0 1px 2px rgba(0, 0, 0, 0.24),
-      0 3px 10px rgba(0, 0, 0, 0.14);
-  }
+:root[data-scheme='light'] .nub-orb {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    0 3px 10px rgba(0, 0, 0, 0.14);
+}
 
-  .nub-edge {
-    box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.1);
-  }
+:root[data-scheme='light'] .nub-edge {
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.1);
 }
 
 /* The listening rim — the pill's 1.25 px ring, cut from a turning conic. */
@@ -806,13 +1059,11 @@ body {
   transform: none;
 }
 
-@media (prefers-color-scheme: light) {
-  .nub-tray {
-    box-shadow:
-      inset 0 0 0 0.5px rgba(255, 255, 255, 0.1),
-      0 1px 2px rgba(0, 0, 0, 0.24),
-      0 3px 10px rgba(0, 0, 0, 0.14);
-  }
+:root[data-scheme='light'] .nub-tray {
+  box-shadow:
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.1),
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    0 3px 10px rgba(0, 0, 0, 0.14);
 }
 
 .bar-warmup {
@@ -891,6 +1142,11 @@ body {
   }
 
   .pill-glyph[data-kind='sparkle'][data-on='true'] {
+    animation: none;
+  }
+
+  .pill-sweep,
+  .pill[data-shape='step'] .pill-sweep {
     animation: none;
   }
 

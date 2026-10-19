@@ -3,6 +3,7 @@ import {
   MOMENTARY_HOLD_MS,
   type BarVisibility,
   type DictationEvent,
+  type PillLook,
 } from '@murmur/shared'
 
 /**
@@ -125,21 +126,25 @@ export const PILL = {
    * you think, and collapses once; the old lesson (four widths per utterance
    * read as fidgeting) still holds.
    *
-   * 144 is sized from the inside out: eleven 3 px bars on a 3 px gap span
-   * 63 px, the hands-free badge needs 26 px on the left and the timer 40 on
-   * the right, and the spectrum stays centred between them.
+   * These are the Island's (and the Lantern's); the other looks size
+   * themselves in {@link PILL_LOOKS}.
+   *
+   * 112 × 24, down from the first cut's 144 × 28, which read as too much
+   * capsule while dictating. Sized from the inside out: nine 2.5 px bars on a
+   * 2.5 px gap span 42.5 px, the hands-free badge needs 21 px on the left and
+   * the timer 34 on the right, and the spectrum stays centred between them.
    */
-  width: 144,
-  height: 28,
+  width: 112,
+  height: 24,
   /** The ✓ pulls the capsule into a circle, a touch taller than the pill. */
-  checkSize: 30,
+  checkSize: 26,
   /** Error pills size to their label, within these bounds. */
-  messageMinWidth: 120,
+  messageMinWidth: 110,
   messageMaxWidth: 300,
-  /** Glyph (14) + gap (6) + side padding (16 each) around the label. */
-  messagePadding: 52,
-  /** ~6.9 px per character of 12.5 px semibold SF. */
-  messageCharWidth: 6.9,
+  /** Glyph (12) + gap (5) + side padding (14 each) around the label. */
+  messagePadding: 45,
+  /** ~6.6 px per character of 12 px semibold SF. */
+  messageCharWidth: 6.6,
   /**
    * How far above the bottom of its window the pill sits.
    *
@@ -162,19 +167,24 @@ export const PILL = {
   /** The listening light's brightness: smooth, never overshooting. */
   glow: { response: 0.42, damping: 1 },
   /** The spectrum. */
-  bars: 11,
-  barWidth: 3,
-  barGap: 3,
+  bars: 9,
+  barWidth: 2.5,
+  barGap: 2.5,
   /** A silent bar is a dot. */
-  barMin: 3,
+  barMin: 2.5,
   /** Five px of black above and below the tallest bar. */
-  barMax: 18,
+  barMax: 14,
   /** The transcribing ripple: one pass a second, ~half a bar of lag per dot. */
   rippleHz: 0.95,
-  ripplePhase: 0.48,
-  rippleLift: 6,
+  ripplePhase: 0.55,
+  rippleLift: 4.5,
   /** The canvas the bars are drawn on — fixed, centred, clipped by the pill. */
-  canvasWidth: 72,
+  canvasWidth: 56,
+  /**
+   * Hands-free: how far the spectrum steps towards the badge, so it sits
+   * centred between badge and timer rather than on the capsule (bar.css).
+   */
+  timerShift: 5,
   /**
    * The bloom behind the pill: a soft disc of the rim's colours, this much
    * larger than the capsule, rasterised once and only ever scaled, turned and
@@ -189,16 +199,130 @@ export const PILL = {
   bloomSpreadY: 40,
   bloomDisc: 120,
   /**
-   * The rim's turning disc: just wider than the lit capsule's diagonal
-   * (√(144² + 28²) ≈ 147), and no wider — every pixel of it is rasterised.
+   * The rim's turning disc: wider than the widest lit capsule's diagonal
+   * (the Ribbon's √(124² + 24²) ≈ 126), and not much wider — every pixel of
+   * it is rasterised.
    */
-  rimDisc: 156,
+  rimDisc: 140,
   /** Two slow, different turns, so rim and bloom never visibly lock step. */
   rimTurnMs: 4600,
   bloomTurnMs: 7000,
   /** Reduce Motion: the level still shows, a few times a second. */
   reducedMotionFrameMs: 200,
 } as const
+
+/**
+ * Every look's working size, and the word its polishing step uses.
+ *
+ * The states, springs and timings are shared; what changes is how much
+ * capsule each drawing needs. The Island and the Lantern hold a row of bars
+ * and a badge and a timer. The Glow is nearly empty inside — its light is on
+ * the rim — so it can be the smallest. The Ribbon's waves need length more
+ * than height. Each look's ✓ is its own shape: the Island's circle, the
+ * Glow's short lozenge with the light still on its edge, the Ribbon's thread
+ * bent into a tick.
+ */
+export const PILL_LOOKS = {
+  island: {
+    width: PILL.width,
+    height: PILL.height,
+    checkWidth: PILL.checkSize,
+    checkHeight: PILL.checkSize,
+    polishGlyph: 'sparkle',
+    polishLabel: 'Polishing',
+  },
+  glow: {
+    width: 100,
+    height: 22,
+    checkWidth: 40,
+    checkHeight: 22,
+    polishGlyph: 'sparkle',
+    polishLabel: 'Polishing',
+  },
+  ribbon: {
+    width: 124,
+    height: 24,
+    checkWidth: 44,
+    checkHeight: 24,
+    polishGlyph: 'sparkle',
+    polishLabel: 'Polishing',
+  },
+  /** October: the Island's shape; the cauldron's word. */
+  lantern: {
+    width: PILL.width,
+    height: PILL.height,
+    checkWidth: PILL.checkSize,
+    checkHeight: PILL.checkSize,
+    polishGlyph: 'moon',
+    polishLabel: 'Brewing',
+  },
+} as const satisfies Record<
+  PillLook,
+  {
+    width: number
+    height: number
+    checkWidth: number
+    checkHeight: number
+    polishGlyph: 'sparkle' | 'moon'
+    polishLabel: string
+  }
+>
+
+/**
+ * The Ribbon look's waves (Siri's, inside a capsule).
+ *
+ * Three translucent waves, each a sine under a bell (`(4 / (4 + x⁴))⁴` over
+ * x ∈ [−2, 2]), so they swell in the middle and vanish at both ends rather
+ * than being clipped by the glass. Different frequencies, speeds and phases,
+ * so the crests braid and never visibly repeat. In dark mode they add
+ * (`lighter`), which is what makes the overlaps glow; on light glass adding
+ * goes to white, so they are drawn with plain alpha in deeper colours.
+ */
+export const RIBBON = {
+  waves: [
+    { dark: '92,225,255', light: '0,150,210', frequency: 1.15, speed: 2.1, weight: 1, phase: 0 },
+    {
+      dark: '255,80,180',
+      light: '220,40,140',
+      frequency: 1.7,
+      speed: -1.7,
+      weight: 0.78,
+      phase: 2.1,
+    },
+    {
+      dark: '124,108,255',
+      light: '90,70,230',
+      frequency: 0.82,
+      speed: 1.35,
+      weight: 0.9,
+      phase: 4.2,
+    },
+  ],
+  /** Points per wave. */
+  samples: 64,
+  /** Clear of the capsule's rounded ends. */
+  inset: 8,
+  /** Silence still breathes a little: the waves never quite lie flat while listening. */
+  restAmplitude: 2,
+  /** Full voice adds this much: 10 px of peak in a 24 px capsule. */
+  voiceAmplitude: 8,
+  /** Polishing: low and pastel, behind the word. */
+  polishAmplitude: 2.6,
+  /** Half the thread's length before it bends into the ✓. */
+  threadHalf: 50,
+  /**
+   * With a hands-free badge on the left or a timer on the right, the waves
+   * and the thread start clear of them instead of running underneath.
+   */
+  crowdedInset: 32,
+  crowdedThreadHalf: 27,
+  /** One pass of the transcribing bead. */
+  beadMs: 1100,
+  amplitudeSpring: { response: 0.3, damping: 0.9 },
+  tickSpring: { response: 0.34, damping: 0.9 },
+} as const
+
+export type RibbonWave = (typeof RIBBON.waves)[number]
 
 /** The pill's colours. The body is the same in both appearances. */
 export const PILL_COLOR = {
@@ -222,6 +346,22 @@ export const PILL_COLOR = {
 export const PILL_IRIDESCENCE =
   'conic-gradient(from 0deg, #5ce1ff, #4f8cff, #9a6bff, #ff5fb0, #ffb34f, #ffe45c, #5ce1ff)'
 
+/**
+ * The Lantern's light: pumpkin, ember and witch-purple, with one sour slime
+ * green to keep it from reading as plain autumn. Turned exactly like the
+ * Island's, so it costs exactly the same.
+ */
+export const LANTERN_IRIDESCENCE =
+  'conic-gradient(from 0deg, #ff7a1a, #ffb347, #ff5a1f, #8b3dff, #5b21b6, #7cff4f, #ff7a1a)'
+
+/** Each look's edge light. The Ribbon has none: its waves are its light. */
+export const LOOK_LIGHT: Record<PillLook, string | null> = {
+  island: PILL_IRIDESCENCE,
+  glow: PILL_IRIDESCENCE,
+  ribbon: null,
+  lantern: LANTERN_IRIDESCENCE,
+}
+
 /** What the pill draws inside itself. */
 export type PillShape =
   /** Nothing — the resting sliver is the statement. */
@@ -238,6 +378,8 @@ export type PillShape =
   | 'message'
 
 export interface PillVisual {
+  /** Which drawing (settings: pillLook). */
+  look: PillLook
   shape: PillShape
   width: number
   height: number
@@ -248,7 +390,7 @@ export interface PillVisual {
   /** The small mark at the pill's leading edge while listening. */
   badge: 'handsFree' | 'command' | null
   /** The glyph beside the label, for `step` and `message`. */
-  glyph: 'sparkle' | 'pen' | 'warning' | null
+  glyph: 'sparkle' | 'moon' | 'pen' | 'warning' | null
   label: string
   /** Hands-free shows how long it has been listening. */
   timer: boolean
@@ -263,9 +405,16 @@ export interface PillVisual {
  * The words for assistive tech come from the shared state model unchanged, so
  * VoiceOver says exactly what it said before the redesign.
  */
-export function describePill(event: DictationEvent, recording = false): PillVisual {
+export function describePill(
+  event: DictationEvent,
+  recording = false,
+  look: PillLook = 'island',
+): PillVisual {
   const words = describeWords(event)
+  const size = PILL_LOOKS[look]
+  const working = { width: size.width, height: size.height }
   const common = {
+    look,
     lit: false,
     tone: null,
     badge: null,
@@ -288,43 +437,34 @@ export function describePill(event: DictationEvent, recording = false): PillVisu
     case 'listening':
       return {
         ...common,
+        ...working,
         shape: 'spectrum',
-        width: PILL.width,
-        height: PILL.height,
         lit: true,
         badge: event.command ? 'command' : event.handsFree ? 'handsFree' : null,
         timer: event.handsFree,
       }
     case 'processing':
       if (event.command) {
-        return {
-          ...common,
-          shape: 'step',
-          width: PILL.width,
-          height: PILL.height,
-          glyph: 'pen',
-          label: 'Editing',
-        }
+        return { ...common, ...working, shape: 'step', glyph: 'pen', label: 'Editing' }
       }
       if (event.stage === 'polishing') {
         return {
           ...common,
+          ...working,
           shape: 'step',
-          width: PILL.width,
-          height: PILL.height,
-          glyph: 'sparkle',
-          label: 'Polishing',
+          glyph: size.polishGlyph,
+          label: size.polishLabel,
         }
       }
-      return { ...common, shape: 'ripple', width: PILL.width, height: PILL.height }
+      return { ...common, ...working, shape: 'ripple' }
     case 'inserting':
-      return { ...common, shape: 'ripple', width: PILL.width, height: PILL.height }
+      return { ...common, ...working, shape: 'ripple' }
     case 'inserted':
       return {
         ...common,
         shape: 'check',
-        width: PILL.checkSize,
-        height: PILL.checkSize,
+        width: size.checkWidth,
+        height: size.checkHeight,
         tone: 'success',
       }
     case 'error': {
@@ -335,7 +475,7 @@ export function describePill(event: DictationEvent, recording = false): PillVisu
         ...common,
         shape: 'message',
         width: messageWidth(label),
-        height: PILL.height,
+        height: size.height,
         tone: 'error',
         glyph: 'warning',
         label,

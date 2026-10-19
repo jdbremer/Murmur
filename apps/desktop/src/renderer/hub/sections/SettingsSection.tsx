@@ -80,6 +80,24 @@ const BAR_STYLE = [
   { value: 'corner' as const, label: 'Orb, in a corner' },
 ]
 
+const PILL_LOOK = [
+  { value: 'island' as const, label: 'Island' },
+  { value: 'glow' as const, label: 'Glow' },
+  { value: 'ribbon' as const, label: 'Ribbon' },
+  { value: 'lantern' as const, label: 'Lantern (Halloween)' },
+]
+
+/** One line per look, shown under the picker for the one chosen. */
+const PILL_LOOK_HINT: Record<(typeof PILL_LOOK)[number]['value'], string> = {
+  island:
+    'Black in light and dark mode, with bars that follow your voice and a colourful edge light while it listens.',
+  glow: 'Glass that follows your Mac’s appearance. The edge light carries everything: it turns while you speak, sends a comet round while it transcribes, and shimmers while it polishes.',
+  ribbon:
+    'Coloured waves that swell with your voice, like Siri. They gather into one thread while it transcribes, and the thread bends into the tick.',
+  lantern:
+    'The Island for October: pumpkin and purple candlelight that flickers while you speak, and two eyes in the dark while it rests.',
+}
+
 const BAR_CORNER = [
   { value: 'bottomLeft' as const, label: 'Bottom left' },
   { value: 'bottomRight' as const, label: 'Bottom right' },
@@ -294,6 +312,17 @@ export function SettingsSection(): React.JSX.Element {
             onChange={(barStyle) => void update({ barStyle })}
           />
         </Row>
+        {settings.barStyle === 'pill' ? (
+          <Row label="Look" hint={PILL_LOOK_HINT[settings.pillLook]} htmlFor="settings-pill-look">
+            <Select
+              id="settings-pill-look"
+              label="Pill look"
+              value={settings.pillLook}
+              options={PILL_LOOK}
+              onChange={(pillLook) => void update({ pillLook })}
+            />
+          </Row>
+        ) : null}
         {settings.barStyle === 'corner' ? (
           <Row
             label="Corner"

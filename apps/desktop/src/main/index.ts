@@ -750,6 +750,11 @@ async function bootstrap(): Promise<void> {
     if (previous.barStyle !== next.barStyle || previous.barCorner !== next.barCorner) {
       windows.refreshBarBounds()
     }
+    // A new pill look is a new set of drawings to compile: the Bar rehearses
+    // it (Bar.tsx), and a hidden window has to be lent for that, as at launch.
+    if (previous.pillLook !== next.pillLook && next.barVisibility !== 'hidden') {
+      windows.beginBarWarmup(barWarmedUp)
+    }
     if (
       previous.sttModelId !== next.sttModelId ||
       previous.polishModelId !== next.polishModelId ||
