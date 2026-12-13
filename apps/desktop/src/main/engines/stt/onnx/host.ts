@@ -3,6 +3,8 @@ import { join } from 'node:path'
 
 import { analyse } from '../../../audio/vad'
 
+import { closeFinalSentence } from '../final-punctuation'
+import { CacheAwareStream, type CacheAwareMeta } from './cache-aware-stream'
 import { ctcAverageLogProb, decodeByteLevelTokens, decodeCtcGreedy } from './ctc-decode'
 import { computeLogMel, PARAKEET_MEL } from './featurizer'
 import { computeGraniteFeatures } from './granite-features'
@@ -49,6 +51,19 @@ interface LoadedModel {
     hiddenSize: number
     decoderLayers: number
   } | null
+  /** Cache-aware streaming models only, from the export's `config.json`. */
+  streaming: CacheAwareMeta | null
+}
+
+/** The dictation being streamed, if any. One at a time. */
+interface ActiveStream {
+  streamId: number
+  stream: CacheAwareStream
+  model: LoadedModel
+  /** Text last sent as a partial, so a push that added nothing sends nothing. */
+  sent: string
+  /** The first failure, held for the `stream-finish` that will ask. */
+  error: string | null
 }
 
 interface ParentPortLike {
@@ -57,6 +72,7 @@ interface ParentPortLike {
 }
 
 let model: LoadedModel | null = null
+let active: ActiveStream | null = null
 
 function reply(message: OnnxResponse): void {
   const parentPort = (process as unknown as { parentPort?: ParentPortLike }).parentPort
@@ -166,6 +182,7 @@ async function loadParakeet(
       hiddenSize: meta.hiddenSize,
       decoderLayers: meta.decoderLayers,
     },
+    streaming: null,
   }
 
   reply({ type: 'ok', id: request.id })
@@ -211,9 +228,219 @@ async function loadGraniteCtc(
     ),
     config: { decoderStartTokenId: 0, eosTokenId: 0, padTokenId: 0, maxLength: 0 },
     tdt: null,
+    streaming: null,
   }
 
   reply({ type: 'ok', id: request.id })
+}
+
+/**
+ * Load a cache-aware streaming transducer (`export_nemotron_streaming.py`).
+ *
+ * Three graphs like Parakeet's, but the encoder is a step over one chunk
+ * with its caches as inputs and outputs, so it can run while the user is
+ * still speaking. Everything the step and the decode loop need to know about
+ * the checkpoint — the cache shapes, the chunk arithmetic, the mel front end —
+ * comes from the export's own `config.json`.
+ */
+async function loadCacheAware(
+  request: Extract<OnnxRequest, { type: 'load' }>,
+  createSession: SessionFactory,
+): Promise<void> {
+  const find = (needle: string): string | undefined =>
+    request.files.find((file) => file === needle || file.endsWith(`/${needle}`))
+  const encoderFile = find('encoder-streaming.onnx')
+  const decoderFile = find('decoder.onnx')
+  const jointFile = find('joint.onnx')
+  const vocabFile = find('vocab.json')
+  const configFile = find('config.json')
+  if (!encoderFile || !decoderFile || !jointFile || !vocabFile || !configFile) {
+    reply({
+      type: 'error',
+      id: request.id,
+      reason: 'model-missing',
+      message:
+        `Model "${request.modelId}" is incomplete: a streaming transducer needs ` +
+        `encoder-streaming.onnx, decoder.onnx, joint.onnx, vocab.json and config.json, found ` +
+        `[${request.files.join(', ')}].`,
+    })
+    return
+  }
+
+  let meta: CacheAwareMeta & { kind?: string }
+  try {
+    meta = JSON.parse(readFileSync(join(request.directory, configFile), 'utf8')) as typeof meta
+  } catch (error) {
+    reply({
+      type: 'error',
+      id: request.id,
+      reason: 'model-missing',
+      message: `Could not read ${configFile}: ${error instanceof Error ? error.message : String(error)}`,
+    })
+    return
+  }
+  if (meta.kind !== 'cache-aware-rnnt' || meta.blankTokenId !== meta.vocabSize - 1) {
+    reply({
+      type: 'error',
+      id: request.id,
+      reason: 'unknown',
+      message: `${configFile} does not describe a cache-aware RNN-T export this host can run.`,
+    })
+    return
+  }
+
+  const [encoder, decoder, joint] = await Promise.all([
+    createSession(join(request.directory, encoderFile)),
+    createSession(join(request.directory, decoderFile)),
+    createSession(join(request.directory, jointFile)),
+  ])
+
+  model = {
+    modelId: request.modelId,
+    family: 'cache-aware-rnnt',
+    encoder,
+    decoder,
+    joint,
+    tokenizer: loadTokenizer(
+      'vocab.json',
+      readFileSync(join(request.directory, vocabFile), 'utf8'),
+    ),
+    config: { decoderStartTokenId: 0, eosTokenId: 0, padTokenId: 0, maxLength: 0 },
+    tdt: null,
+    // Older exports wrote no band edges, and an undefined edge makes every
+    // filter NaN — silently, as an empty transcript. NeMo's span the band.
+    streaming: {
+      ...meta,
+      mel: {
+        ...meta.mel,
+        fMin: meta.mel.fMin ?? 0,
+        fMax: meta.mel.fMax ?? meta.mel.sampleRate / 2,
+      },
+    },
+  }
+
+  reply({ type: 'ok', id: request.id, streaming: true })
+}
+
+function openStream(current: LoadedModel, lookahead: number): CacheAwareStream {
+  const meta = current.streaming
+  const { decoder, joint } = current
+  if (!meta || !decoder || !joint) throw new Error('The loaded model cannot stream')
+  return new CacheAwareStream(
+    { encoder: current.encoder, decoder, joint },
+    tensorFactory(),
+    meta,
+    lookahead,
+  )
+}
+
+/** The text a stream has decoded so far. */
+function streamText(current: LoadedModel, stream: CacheAwareStream): string {
+  return decodeTokens(current.tokenizer, stream.tokens).trim()
+}
+
+/**
+ * A whole recording through the streaming model, for the callers that are not
+ * dictation (file transcription, a stream that failed and fell back). It uses
+ * the longest chunk the checkpoint offers, which is also its most accurate.
+ */
+async function transcribeCacheAware(
+  current: LoadedModel,
+  pcm: Float32Array,
+  started: number,
+  id: number,
+): Promise<void> {
+  const lookahead = Math.max(...(current.streaming?.lookahead ?? [0]))
+  const stream = openStream(current, lookahead)
+  await stream.push(pcm)
+  await stream.finish()
+  reply({
+    type: 'transcribed',
+    id,
+    text: closeFinalSentence(streamText(current, stream)),
+    avgLogProb: null,
+    durationMs: Date.now() - started,
+  })
+}
+
+async function handleStream(
+  request: Extract<
+    OnnxRequest,
+    { type: 'stream-start' | 'stream-push' | 'stream-finish' | 'stream-cancel' }
+  >,
+): Promise<void> {
+  switch (request.type) {
+    case 'stream-start': {
+      const current = model
+      if (!current?.streaming) {
+        reply({
+          type: 'error',
+          id: request.id,
+          reason: 'model-missing',
+          message: 'The loaded model cannot stream',
+        })
+        return
+      }
+      active = {
+        streamId: request.streamId,
+        stream: openStream(current, request.lookahead),
+        model: current,
+        sent: '',
+        error: null,
+      }
+      reply({ type: 'ok', id: request.id })
+      return
+    }
+    case 'stream-push': {
+      const session = active
+      if (!session || session.streamId !== request.streamId || session.error) return
+      const pcm = new Float32Array(request.pcm, 0, request.sampleCount)
+      try {
+        const grew = await session.stream.push(pcm)
+        if (!grew || active !== session) return
+        const text = streamText(session.model, session.stream)
+        if (text === session.sent) return
+        session.sent = text
+        reply({ type: 'partial', streamId: session.streamId, text })
+      } catch (error) {
+        session.error = error instanceof Error ? error.message : String(error)
+      }
+      return
+    }
+    case 'stream-finish': {
+      const session = active
+      if (!session || session.streamId !== request.streamId) {
+        reply({ type: 'error', id: request.id, reason: 'unknown', message: 'No such stream' })
+        return
+      }
+      const started = Date.now()
+      try {
+        if (session.error) throw new Error(session.error)
+        await session.stream.finish()
+        reply({
+          type: 'transcribed',
+          id: request.id,
+          text: closeFinalSentence(streamText(session.model, session.stream)),
+          avgLogProb: null,
+          // What the caller waited for: the tail after release, not the whole stream.
+          durationMs: Date.now() - started,
+        })
+      } catch (error) {
+        reply({
+          type: 'error',
+          id: request.id,
+          reason: 'unknown',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      } finally {
+        if (active === session) active = null
+      }
+      return
+    }
+    case 'stream-cancel':
+      if (active?.streamId === request.streamId) active = null
+      return
+  }
 }
 
 async function handleLoad(
@@ -229,6 +456,11 @@ async function handleLoad(
 
   if (request.family === 'granite-ctc') {
     await loadGraniteCtc(request, createSession)
+    return
+  }
+
+  if (request.family === 'cache-aware-rnnt') {
+    await loadCacheAware(request, createSession)
     return
   }
 
@@ -266,6 +498,7 @@ async function handleLoad(
     tokenizer,
     config: readGenerationConfig(request.directory, request.files),
     tdt: null,
+    streaming: null,
   }
 
   reply({ type: 'ok', id: request.id })
@@ -442,6 +675,11 @@ async function handleTranscribe(
     return
   }
 
+  if (current.family === 'cache-aware-rnnt') {
+    await transcribeCacheAware(current, pcm, started, request.id)
+    return
+  }
+
   // Moonshine takes the raw waveform — no mel front-end (see moonshine-decode.ts).
   const moonshineDecoder = current.decoder
   if (!moonshineDecoder) {
@@ -512,9 +750,17 @@ async function transcribeGraniteCtc(
 async function disposeModel(): Promise<void> {
   const current = model
   model = null
+  active = null
   if (!current) return
   await current.encoder.release?.()
   await current.decoder?.release?.()
+  await current.joint?.release?.()
+}
+
+function tensorFactory(): TensorFactory {
+  const runtime = loadOnnxRuntime()
+  if (!runtime.ok) throw new Error(runtime.detail)
+  return runtime.tensors
 }
 
 function main(): void {
@@ -559,6 +805,12 @@ function main(): void {
       case 'unload':
         await disposeModel()
         reply({ type: 'ok', id: request.id })
+        return
+      case 'stream-start':
+      case 'stream-push':
+      case 'stream-finish':
+      case 'stream-cancel':
+        await handleStream(request)
         return
     }
   }

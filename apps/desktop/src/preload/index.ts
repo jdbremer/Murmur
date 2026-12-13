@@ -44,6 +44,7 @@ const api: MurmurApi = {
     getState: () => ipc.invoke('dictation.getState'),
     subscribe: (listener) => ipc.on('dictation.state', listener),
     onLevel: (listener) => ipc.on('audio.level', listener),
+    onPartial: (listener) => ipc.on('dictation.partial', listener),
     cancel: () => ipc.invoke('dictation.cancel'),
     startHandsFree: () => ipc.invoke('dictation.startHandsFree'),
     stopHandsFree: () => ipc.invoke('dictation.stopHandsFree'),

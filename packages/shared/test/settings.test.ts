@@ -29,6 +29,7 @@ describe('SettingsSchema', () => {
       barCorner: 'bottomLeft',
       pillLook: 'island',
       barFlourish: true,
+      livePartials: false,
       sttModelId: null,
       polishModelId: null,
       externalEndpoint: null,

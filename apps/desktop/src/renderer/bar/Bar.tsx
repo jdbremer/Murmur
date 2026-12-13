@@ -12,6 +12,7 @@ import type {
 } from '@murmur/shared'
 
 import { useReducedMotion } from '../hooks/useReducedMotion'
+import { Caption } from './Caption'
 import { Nub } from './Nub'
 import { Capsule } from './Pill'
 import {
@@ -83,6 +84,11 @@ export function Bar(): React.JSX.Element | null {
   useScheme(appearance)
   /** Brighten the light for a beat as listening starts (settings: barFlourish). */
   const [flourishEnabled, setFlourishEnabled] = useState(true)
+  /** Live captions from a streaming speech model (settings: livePartials). */
+  const [captionsEnabled, setCaptionsEnabled] = useState(false)
+  const [caption, setCaption] = useState('')
+  /** The last state received, so a new dictation can clear the old caption. */
+  const lastStateRef = useRef<DictationEvent['state']>('idle')
   const [hovered, setHovered] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [devices, setDevices] = useState<AudioDevice[]>([])
@@ -117,6 +123,11 @@ export function Bar(): React.JSX.Element | null {
 
   useEffect(() => {
     const receive = (next: DictationEvent): void => {
+      // A new dictation starts with an empty caption. Cleared here, as it
+      // begins, rather than as the last one ends: clearing at the end would
+      // empty the box while its fade-out was still on screen.
+      if (next.state === 'listening' && lastStateRef.current !== 'listening') setCaption('')
+      lastStateRef.current = next.state
       presenter.current.receive(next, Date.now())
       if (next.state === 'listening') levelRef.current = next.level
       if (next.state === 'idle') levelRef.current = 0
@@ -128,10 +139,15 @@ export function Bar(): React.JSX.Element | null {
     const unsubscribeLevel = window.murmur.dictation.onLevel(({ level }) => {
       levelRef.current = level
     })
+    const unsubscribePartial = window.murmur.dictation.onPartial(({ text }) => {
+      if (lastStateRef.current === 'listening' || lastStateRef.current === 'processing')
+        setCaption(text)
+    })
 
     return () => {
       unsubscribeState()
       unsubscribeLevel()
+      unsubscribePartial()
     }
   }, [settle])
 
@@ -152,6 +168,7 @@ export function Bar(): React.JSX.Element | null {
       pillLook: PillLook
       appearance: Appearance
       barFlourish: boolean
+      livePartials: boolean
       micDeviceId: string | null
       hotkey: { key: HotkeyKey }
     }): void => {
@@ -162,6 +179,7 @@ export function Bar(): React.JSX.Element | null {
       setLook(settings.pillLook)
       setAppearance(settings.appearance)
       setFlourishEnabled(settings.barFlourish)
+      setCaptionsEnabled(settings.livePartials)
       setMicDeviceId(settings.micDeviceId)
       setHotkeyKey(settings.hotkey.key)
     }
@@ -203,6 +221,14 @@ export function Bar(): React.JSX.Element | null {
   const nubVisual = useMemo(() => describeNub(event, false, recording), [event, recording])
   const cluster = useMemo(() => describeCluster(event), [event])
   const visible = isBarVisible(visibility, event, recording)
+  // Words while they are still being heard; gone once the text is final and
+  // on its way to polishing or the cursor, and out of the hover's way.
+  const captionShown =
+    captionsEnabled &&
+    caption !== '' &&
+    !showCluster &&
+    (event.state === 'listening' ||
+      (event.state === 'processing' && event.stage === 'transcribing'))
 
   // The start-up rehearsal (WARMUP): every drawing once, invisibly, so the
   // first real dictation finds its GPU pipelines already compiled.
@@ -552,6 +578,12 @@ export function Bar(): React.JSX.Element | null {
             void window.murmur.settings.set({ micDeviceId: deviceId }).catch(noop)
           }}
         />
+      ) : null}
+
+      {/* Mounted whenever captions are on, at dormant opacity when hidden, so
+          the first word never pays for rasterising its layer. */}
+      {captionsEnabled && !warming ? (
+        <Caption text={caption} shown={captionShown} reducedMotion={reducedMotion} />
       ) : null}
 
       {/*

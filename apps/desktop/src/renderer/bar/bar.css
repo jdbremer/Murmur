@@ -1170,3 +1170,44 @@ body {
     opacity: 1;
   }
 }
+
+/*
+ * Live captions (Caption.tsx). A fixed, strictly contained box above the
+ * pill: words arriving re-lay out only the text inside it. Bottom-anchored, so
+ * the newest words sit on the last line and the oldest leave through the top
+ * under a fade.
+ */
+.bar-caption {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  contain: strict;
+  pointer-events: none;
+  user-select: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 18px);
+}
+
+.bar-caption-text {
+  margin: 0;
+  text-align: center;
+  font-size: 13px;
+  line-height: 22px;
+  font-weight: 500;
+  letter-spacing: 0.005em;
+  color: rgba(255, 255, 255, 0.94);
+  overflow-wrap: anywhere;
+}
+
+/* One background per line, the subtitle way: it grows with the words rather
+   than as a box resizing around them. */
+.bar-caption-text > span {
+  background: rgba(0, 0, 0, 0.82);
+  border-radius: 6px;
+  padding: 2px 7px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}

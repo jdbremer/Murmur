@@ -1,11 +1,12 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import type { DictationRecord, StyleProfile } from '@murmur/shared'
 import { DictationOrchestrator } from '../../apps/desktop/src/main/dictation/orchestrator'
 import { DictationStateMachine } from '../../apps/desktop/src/main/dictation/state-machine'
 import { WhisperCppEngine } from '../../apps/desktop/src/main/engines/stt/whisper-cpp'
+import { OnnxRuntimeEngine } from '../../apps/desktop/src/main/engines/stt/onnx-runtime'
 import { LlamaCppPolishEngine } from '../../apps/desktop/src/main/engines/polish/llama-cpp'
 import { TranscribeQueue } from '../../apps/desktop/src/main/engines/stt-queue'
 import {
@@ -15,8 +16,32 @@ import {
 } from '../../apps/desktop/src/main/engines/polish/prompt'
 import { trimSilence } from '../../apps/desktop/src/main/audio/vad'
 import { createNullLogger } from '../../apps/desktop/src/main/logging'
-import type { ModelRef } from '../../apps/desktop/src/main/engines/types'
+import type { ModelRef, SttEngine } from '../../apps/desktop/src/main/engines/types'
 import { readPcm } from './wav'
+
+// The ONNX engine runs its host in an Electron utility process. Here it runs
+// the built host (`npm run build` → apps/desktop/out/main/onnx-host.js) as a
+// plain Node child instead, which the host supports for exactly this; the
+// `advanced` serialisation carries PCM ArrayBuffers as Electron's channel does.
+vi.mock('electron', async () => {
+  const { fork } = await import('node:child_process')
+  return {
+    utilityProcess: {
+      fork: (path: string, args: string[]) => {
+        const child = fork(path, args, {
+          serialization: 'advanced',
+          stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+        })
+        return {
+          on: (event: string, listener: (...values: unknown[]) => void) =>
+            child.on(event, listener),
+          postMessage: (message: unknown) => child.send(message as object),
+          kill: () => child.kill(),
+        }
+      },
+    },
+  }
+})
 
 /** Opt-in real-model benchmark. Uses owned sidecars, no microphone, paste, or user database. */
 it('replays speech at real cadence and compares release-to-ready with batch processing', async () => {
@@ -32,6 +57,8 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
     cases: { name: string; wav: string; pauseMs?: number }[]
     temperatures?: ('cold' | 'warm')[]
     modes?: ('batch' | 'overlap')[]
+    /** Where the built ONNX host is, for an `onnx-runtime` STT model. */
+    onnxHostDirectory?: string
   }
   const output = resolve(process.env['MURMUR_LATENCY_OUTPUT'] ?? '.agent/latency-eval/results.json')
   const profile: StyleProfile = {
@@ -46,7 +73,13 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
     appPath: process.cwd(),
     log: createNullLogger(),
   }
-  const stt = new WhisperCppEngine(options)
+  const stt: SttEngine =
+    config.stt.engine === 'onnx-runtime'
+      ? new OnnxRuntimeEngine({
+          hostDirectory: resolve(config.onnxHostDirectory ?? 'apps/desktop/out/main'),
+          log: createNullLogger(),
+        })
+      : new WhisperCppEngine(options)
   const results: Record<string, unknown>[] = []
   const request = (text: string) => ({
     ...buildPolishPrompt({
@@ -62,7 +95,7 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
   try {
     await stt.load(config.stt, { language: 'en', vocabulary: [] })
     expect(stt.status().state).toBe('ready')
-    // Pay Whisper's first inference setup before either measured path.
+    // Pay the STT engine's first inference setup before either measured path.
     await stt.transcribe(readPcm(config.cases[0]!.wav), { language: 'en', vocabulary: [] })
     for (const entry of config.cases) {
       const pcm = readPcm(entry.wav)
@@ -90,11 +123,13 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
                 language: 'en',
                 vocabulary: [],
               })
+              const transcribed = performance.now()
               const polished = await polish.polish(request(raw.text))
               expect(polished.truncated).not.toBe(true)
               expect(checkPolishOutput(raw.text, polished.text).ok).toBe(true)
               result = {
                 releaseToReadyMs: performance.now() - released,
+                releaseToTranscriptMs: transcribed - released,
                 rawText: raw.text,
                 polishedText: polished.text,
                 metrics: polished.metrics,
@@ -149,8 +184,19 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
               orchestrator.end()
               const record = await completed
               expect(record.polishedText).toBeTruthy()
+              const events = record.timings.events ?? []
+              const releasedAt = events.find(
+                (event) => event.stage === 'capture' && event.event === 'release',
+              )?.atMs
+              const transcribedAt = events
+                .filter((event) => event.stage === 'stt' && event.event === 'completed')
+                .at(-1)?.atMs
               result = {
                 releaseToReadyMs: record.timings.releaseToPasteMs,
+                releaseToTranscriptMs:
+                  releasedAt !== undefined && transcribedAt !== undefined
+                    ? Math.max(0, transcribedAt - releasedAt)
+                    : null,
                 rawText: record.rawText,
                 polishedText: record.polishedText,
                 timings: record.timings,
@@ -166,6 +212,7 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
                 temperature,
                 mode,
                 releaseToReadyMs: result.releaseToReadyMs,
+                releaseToTranscriptMs: result.releaseToTranscriptMs,
               }),
             )
           } finally {

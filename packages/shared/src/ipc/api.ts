@@ -57,6 +57,8 @@ export interface MurmurApi {
     subscribe(listener: (event: Evt<'dictation.state'>) => void): Unsubscribe
     /** High-rate mic amplitude, separate from state transitions. */
     onLevel(listener: (event: Evt<'audio.level'>) => void): Unsubscribe
+    /** Live caption text from a streaming speech model. */
+    onPartial(listener: (event: Evt<'dictation.partial'>) => void): Unsubscribe
     cancel(): Promise<void>
     startHandsFree(): Promise<void>
     stopHandsFree(): Promise<void>

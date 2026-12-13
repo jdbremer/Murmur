@@ -348,6 +348,16 @@ export function SettingsSection(): React.JSX.Element {
             onChange={(barFlourish) => void update({ barFlourish })}
           />
         </Row>
+        <Row
+          label="Live captions"
+          hint="Show your words above the pill as you speak. Only a streaming speech model can do this; with any other model the pill looks as it always has."
+        >
+          <Toggle
+            label="Live captions"
+            checked={settings.livePartials}
+            onChange={(livePartials) => void update({ livePartials })}
+          />
+        </Row>
         {/* Three visible options instead of a dropdown that hides two of them.
             No `htmlFor`: a radio group is labelled as a group, not by a label
             pointing at one of its buttons. */}

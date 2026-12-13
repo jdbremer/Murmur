@@ -790,6 +790,12 @@ export const eventContract = {
   'dictation.state': DictationEventSchema,
   /** High-rate mic amplitude for the Bar's waveform. */
   'audio.level': AudioLevelEventSchema,
+  /**
+   * The words recognised so far while the user speaks, from a streaming
+   * speech model, when the user turned on live captions (settings:
+   * livePartials). The text only grows within one dictation.
+   */
+  'dictation.partial': z.object({ text: z.string().max(20_000) }),
   /** Broadcast after any successful `settings.set`, to all windows. */
   'settings.changed': SettingsSchema,
   /**

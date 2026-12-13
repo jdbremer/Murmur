@@ -17,8 +17,20 @@ import {
   type ModelRef,
   type SttEngine,
   type SttOptions,
+  type SttStream,
+  type SttStreamOptions,
   type UtteranceOptions,
 } from '../types'
+
+/**
+ * Right context for dictation, in 80 ms encoder frames: 6 is a 560 ms chunk.
+ *
+ * Measured on an M2 Pro (docs/streaming-stt-2026-12-13.md), 560 ms is the
+ * knee: within a few tenths of a point of the 1120 ms chunk's accuracy, at
+ * about a third of the 160 ms chunk's compute, and the text trails the voice
+ * by roughly a word.
+ */
+export const STREAM_LOOKAHEAD = 6
 
 /**
  * The ONNX Runtime STT engine, main-process side (PLAN §3.1, §6.1).
@@ -66,6 +78,10 @@ export class OnnxRuntimeEngine implements SttEngine {
   #restarts = 0
   #runtimeAvailable: boolean | null = null
   #stopping = false
+  /** Whether the loaded model streams (the host said so at load). */
+  #streaming = false
+  #nextStreamId = 1
+  readonly #partials = new Map<number, (text: string) => void>()
 
   constructor(options: OnnxEngineOptions) {
     this.#log = options.log ?? createLogger('stt:onnx')
@@ -128,6 +144,7 @@ export class OnnxRuntimeEngine implements SttEngine {
       this.#unavailable(mapReason(response.reason), response.message)
       return
     }
+    this.#streaming = response.type === 'ok' && response.streaming === true
 
     this.#status.set({
       state: 'ready',
@@ -171,8 +188,74 @@ export class OnnxRuntimeEngine implements SttEngine {
     }
   }
 
+  openStream(options: SttStreamOptions): SttStream | null {
+    const child = this.#child
+    if (!this.#streaming || !child || this.#status.get().state !== 'ready') return null
+    const streamId = this.#nextStreamId++
+    this.#partials.set(streamId, options.onPartial)
+    // Opening is a request like any other, but nothing waits for it: frames
+    // posted behind it are handled in order, and an open that failed surfaces
+    // as the finish's error.
+    const opened = this.#request({
+      type: 'stream-start',
+      id: this.#nextId++,
+      streamId,
+      lookahead: STREAM_LOOKAHEAD,
+    })
+    opened.catch(() => undefined)
+    let closed = false
+    const close = (): void => {
+      closed = true
+      this.#partials.delete(streamId)
+    }
+    const cancel = (): void => {
+      if (closed) return
+      close()
+      this.#child?.postMessage({ type: 'stream-cancel', id: 0, streamId } satisfies OnnxRequest)
+    }
+    return {
+      push: (frame) => {
+        if (closed || this.#child !== child) return
+        const copy = new Float32Array(frame)
+        child.postMessage({
+          type: 'stream-push',
+          id: 0,
+          streamId,
+          pcm: copy.buffer as ArrayBuffer,
+          sampleCount: copy.length,
+        } satisfies OnnxRequest)
+      },
+      finish: async (signal) => {
+        try {
+          const start = await opened
+          if (start.type === 'error') throw new Error(start.message)
+          const response = await this.#request(
+            { type: 'stream-finish', id: this.#nextId++, streamId },
+            signal,
+          )
+          if (response.type === 'error') throw new Error(response.message)
+          if (response.type !== 'transcribed')
+            throw new Error('Unexpected reply from the STT process')
+          close()
+          this.#log.debug(`stream finished in ${response.durationMs} ms →`, redact(response.text))
+          return {
+            text: normaliseTranscript(response.text),
+            avgLogProb: null,
+            durationMs: response.durationMs,
+          }
+        } finally {
+          // An abandoned finish (abort, error) must not leave the host holding
+          // the session's state.
+          cancel()
+        }
+      },
+      cancel,
+    }
+  }
+
   async unload(): Promise<void> {
     this.#model = null
+    this.#streaming = false
     if (this.#child) {
       try {
         await this.#request({ type: 'unload', id: this.#nextId++ })
@@ -232,6 +315,10 @@ export class OnnxRuntimeEngine implements SttEngine {
 
   #onMessage(message: OnnxResponse): void {
     if (message.type === 'ready') return
+    if (message.type === 'partial') {
+      this.#partials.get(message.streamId)?.(message.text)
+      return
+    }
     const pending = this.#pending.get(message.id)
     if (!pending) return
     this.#pending.delete(message.id)
@@ -241,6 +328,7 @@ export class OnnxRuntimeEngine implements SttEngine {
 
   #onExit(code: number): void {
     this.#child = null
+    this.#partials.clear()
     const error = new Error(`STT utility process exited (code ${code})`)
     for (const [, pending] of this.#pending) {
       clearTimeout(pending.timer)

@@ -615,6 +615,11 @@ async function bootstrap(): Promise<void> {
     watcher.declined(null)
   })
 
+  orchestrator.on('partial', (text) => {
+    if (settings.get().livePartials)
+      ipc.broadcast(windows.uiWebContents(), 'dictation.partial', { text })
+  })
+
   transcriber.on('changed', (event) => {
     ipc.broadcast(windows.uiWebContents(), 'transcribe.changed', event)
   })

@@ -407,6 +407,12 @@ const settingsFields = {
    * travel-and-scale, which is exactly what that preference is about.
    */
   barFlourish: z.boolean(),
+  /**
+   * Show the words above the pill as they are recognised. Only a streaming
+   * speech model produces them, so with any other model this does nothing.
+   * Off by default: it is a prototype (docs/streaming-stt-2026-12-13.md).
+   */
+  livePartials: z.boolean(),
   /** Catalog id of the active STT model; `null` until onboarding picks one. */
   sttModelId: z.string().min(1).nullable(),
   /** Catalog id of the active polish model; `null` when polishing is off. */
@@ -491,6 +497,7 @@ export const SettingsSchema = z.object({
   barCorner: settingsFields.barCorner.default('bottomLeft'),
   pillLook: settingsFields.pillLook.default('island'),
   barFlourish: settingsFields.barFlourish.default(true),
+  livePartials: settingsFields.livePartials.default(false),
   sttModelId: settingsFields.sttModelId.default(null),
   polishModelId: settingsFields.polishModelId.default(null),
   externalEndpoint: settingsFields.externalEndpoint.default(null),
