@@ -350,12 +350,22 @@ export function SettingsSection(): React.JSX.Element {
         </Row>
         <Row
           label="Live captions"
-          hint="Show your words above the pill as you speak. Only a streaming speech model can do this; with any other model the pill looks as it always has."
+          hint="The pill opens into a strip that shows your words as you speak, then settles into the polished text. Needs a streaming speech model and the Island or Lantern look; otherwise the pill looks as it always has."
         >
           <Toggle
             label="Live captions"
             checked={settings.livePartials}
             onChange={(livePartials) => void update({ livePartials })}
+          />
+        </Row>
+        <Row
+          label="Re-check with Parakeet at release"
+          hint="With a streaming speech model, transcribe the whole recording again with Parakeet v3 when you release the key, and use that. A little more accurate before polishing, and about a second slower. Needs Parakeet v3 downloaded."
+        >
+          <Toggle
+            label="Re-check with Parakeet at release"
+            checked={settings.streamingRedecode}
+            onChange={(streamingRedecode) => void update({ streamingRedecode })}
           />
         </Row>
         {/* Three visible options instead of a dropdown that hides two of them.

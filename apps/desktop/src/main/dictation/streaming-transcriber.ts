@@ -12,6 +12,12 @@ interface StreamingOptions {
   signal: AbortSignal
   /** Whole-utterance batch STT, for when the stream fails. */
   fallback: (pcm: Float32Array, signal: AbortSignal) => Promise<Transcript>
+  /**
+   * The accuracy pass (settings: streamingRedecode): the whole recording
+   * through an offline model at release, preferred over the streamed text
+   * when it succeeds. Runs beside the stream's tail, not after it.
+   */
+  redecode?: (pcm: Float32Array, signal: AbortSignal) => Promise<Transcript>
   onSpeech: () => void
   /** The text so far, closed as a sentence, at each pause: a moment to polish speculatively. */
   onPause: (text: string) => void
@@ -70,18 +76,32 @@ export class StreamingTranscriber {
 
   async finish(pcm: Float32Array): Promise<Transcript> {
     this.#sealed = true
-    const { signal, observe } = this.#options
+    const { signal, observe, redecode } = this.#options
+    let trimmed: Float32Array | null = null
+    const speech = (): Float32Array => (trimmed ??= trimSilence(pcm, AUDIO.sampleRate).pcm)
+    // Started first, so the offline decode overlaps the stream's tail.
+    const offline = redecode
+      ? redecode(speech(), signal).then(
+          (transcript) => (transcript.text.trim() ? transcript : null),
+          () => null,
+        )
+      : null
+
+    let streamed: Transcript | null = null
     try {
       observe?.('started')
-      const transcript = await this.#options.stream.finish(signal)
+      streamed = await this.#options.stream.finish(signal)
       observe?.('completed')
-      return transcript
     } catch {
       observe?.(signal.aborted ? 'cancelled' : 'failed')
       signal.throwIfAborted()
-      const trimmed = trimSilence(pcm, AUDIO.sampleRate)
-      return this.#options.fallback(trimmed.pcm, signal)
     }
+    if (offline) {
+      const accurate = await offline
+      signal.throwIfAborted()
+      if (accurate) return accurate
+    }
+    return streamed ?? this.#options.fallback(speech(), signal)
   }
 
   cancel(): void {

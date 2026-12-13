@@ -5,7 +5,10 @@ import { StreamingTranscriber } from '../src/main/dictation/streaming-transcribe
 import type { SttStream } from '../src/main/engines/types'
 import { concat, roomTone, speechLike } from './helpers/pcm'
 
-function harness(finish: SttStream['finish'] = async () => fakeTranscript('final')) {
+function harness(
+  finish: SttStream['finish'] = async () => fakeTranscript('final'),
+  redecode?: (pcm: Float32Array, signal: AbortSignal) => Promise<ReturnType<typeof fakeTranscript>>,
+) {
   const buffer = new UtteranceBuffer()
   const abort = new AbortController()
   const pushed: number[] = []
@@ -26,6 +29,7 @@ function harness(finish: SttStream['finish'] = async () => fakeTranscript('final
     fallback,
     onSpeech,
     onPause: (text) => pauses.push(text),
+    ...(redecode ? { redecode } : {}),
   })
   const feed = (pcm: Float32Array): void => {
     for (let i = 0; i < pcm.length; i += 1600) {
@@ -99,5 +103,44 @@ describe('StreamingTranscriber', () => {
     h.feed(speechLike(500))
     expect(h.stream.cancel).toHaveBeenCalled()
     expect(h.pushed).toEqual([h.preRoll.length])
+  })
+
+  describe('the accuracy pass', () => {
+    it('prefers the offline decode of the whole recording', async () => {
+      const redecode = vi.fn(async () => fakeTranscript('offline'))
+      const h = harness(undefined, redecode)
+      h.feed(concat(speechLike(1000), roomTone(400)))
+      const result = await h.transcriber.finish(h.buffer.drain())
+      expect(result.text).toBe('offline')
+      expect(h.stream.finish).toHaveBeenCalled()
+      // Trimmed of the silence around the speech, as a batch decode is.
+      expect((redecode.mock.calls[0] as unknown[])[0]).toBeInstanceOf(Float32Array)
+    })
+
+    it('keeps the streamed text when the offline decode fails or hears nothing', async () => {
+      for (const redecode of [
+        async () => {
+          throw new Error('offline host gone')
+        },
+        async () => fakeTranscript('  '),
+      ]) {
+        const h = harness(undefined, redecode)
+        h.feed(speechLike(1000))
+        expect((await h.transcriber.finish(h.buffer.drain())).text).toBe('final')
+        expect(h.fallback).not.toHaveBeenCalled()
+      }
+    })
+
+    it('uses the offline text when the stream itself failed', async () => {
+      const h = harness(
+        async () => {
+          throw new Error('host restarted')
+        },
+        async () => fakeTranscript('offline'),
+      )
+      h.feed(speechLike(1000))
+      expect((await h.transcriber.finish(h.buffer.drain())).text).toBe('offline')
+      expect(h.fallback).not.toHaveBeenCalled()
+    })
   })
 })

@@ -2,9 +2,11 @@ import { useLayoutEffect, useRef, useState } from 'react'
 
 import type { DictationEvent, PillLook } from '@murmur/shared'
 
+import { CaptionLine, type CaptionContent } from './CaptionLine'
 import { LevelEnvelope, ribbonOffset, rippleRise, spectrumHeight, tickPoints } from './level'
 import { Spring } from './spring'
 import {
+  DORMANT_OPACITY,
   formatElapsed,
   LOOK_LIGHT,
   PILL,
@@ -50,6 +52,12 @@ export interface CapsuleProps {
   flourish: boolean
   /** The start-up rehearsal's ghost: no role, no test id, invisible to tooling. */
   rehearsal?: boolean
+  /**
+   * The live caption's words (settings: livePartials), or `null` with
+   * captions off. Drawn only while `visual.caption` says the capsule is the
+   * strip; kept mounted, dormant, otherwise.
+   */
+  caption?: CaptionContent | null
 }
 
 export function Capsule({
@@ -61,6 +69,7 @@ export function Capsule({
   faded,
   flourish,
   rehearsal = false,
+  caption = null,
 }: CapsuleProps): React.JSX.Element {
   const [engine] = useState(() => new PillEngine(visual, levelRef))
   const bloomRef = useRef<HTMLSpanElement | null>(null)
@@ -113,6 +122,9 @@ export function Capsule({
         data-lit={visual.lit ? 'true' : undefined}
         data-recording={visual.recording ? 'true' : undefined}
         data-timer={visual.timer ? 'true' : undefined}
+        data-caption={visual.caption ?? undefined}
+        data-captions={caption ? 'true' : undefined}
+        data-badge={visual.badge ?? undefined}
         role={rehearsal ? undefined : 'status'}
         aria-live={rehearsal ? undefined : visual.announce ? 'polite' : 'off'}
         aria-label={rehearsal ? undefined : visual.ariaLabel}
@@ -187,6 +199,14 @@ export function Capsule({
           {/* pathLength=1 lets the draw-on speak in fractions. */}
           <path d="M5.5 12.6l4.1 4.1L18.6 7.6" pathLength={1} />
         </svg>
+
+        {caption ? (
+          <CaptionLine
+            content={caption}
+            on={visual.caption !== null}
+            reducedMotion={reducedMotion}
+          />
+        ) : null}
 
         {visual.recording ? <span title="Recording this meeting" className="pill-rec" /> : null}
       </div>
@@ -283,16 +303,8 @@ interface BarState {
   next: number
 }
 
-/**
- * What "off" means for the rim and the bloom: faint enough that nobody can see
- * it over any wallpaper, and not zero. A fully transparent layer is skipped by
- * the compositor, its tiles are never rasterised, and the first listening frame
- * then pays for rasterising both discs — measured as one dropped frame on the
- * first dictation after launch, every other run. Kept dormant they are drawn
- * once and then cost nothing: nothing about them changes at rest, so nothing
- * is redrawn.
- */
-export const DORMANT_OPACITY = 0.002
+/** Re-exported for the corner orb, which imported it from here first. */
+export { DORMANT_OPACITY }
 
 /** How long the light keeps turning after it goes out — its fade, plus a beat. */
 export const LIGHT_LINGER_MS = 450

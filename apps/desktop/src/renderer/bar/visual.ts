@@ -212,6 +212,67 @@ export const PILL = {
 } as const
 
 /**
+ * What "off" means for the rim and the bloom: faint enough that nobody can see
+ * it over any wallpaper, and not zero. A fully transparent layer is skipped by
+ * the compositor, its tiles are never rasterised, and the first listening frame
+ * then pays for rasterising both discs — measured as one dropped frame on the
+ * first dictation after launch, every other run. Kept dormant they are drawn
+ * once and then cost nothing: nothing about them changes at rest, so nothing
+ * is redrawn.
+ */
+export const DORMANT_OPACITY = 0.002
+
+/**
+ * The live-caption Island (settings: livePartials, with a streaming speech
+ * model): while words arrive the capsule grows, once, into a strip with the
+ * spectrum at its leading end and the words after it.
+ *
+ * One size for the whole caption phase, for the same reason as the working
+ * pill: the capsule grows when the first words land and holds still until the
+ * text settles, never re-sizing per word. The text box inside is a fixed
+ * width too, laid out once, so a capsule mid-spring clips it rather than
+ * re-laying it out every frame.
+ */
+export const CAPTION = {
+  width: 320,
+  height: 28,
+  /** Where the words start: clear of the badge and the spectrum. */
+  textLeft: 80,
+  textRight: 14,
+  /** The spectrum's centre, from the capsule's centre, without and with the hands-free badge. */
+  barsShift: -119,
+  barsShiftBadge: -106,
+  /** The words' slide when a new one pushes the line along. */
+  scroll: { response: 0.34, damping: 0.92 },
+  /**
+   * The settle at release: removed words fade (0–160 ms), the polished line
+   * takes over with the kept words sliding to their new places (150–570 ms),
+   * its new punctuation and words drop in (from 320 ms), and it is held to be
+   * read. Then the ✓.
+   */
+  settleMs: MOMENTARY_HOLD_MS.captionSettle,
+  /**
+   * The rim's turning disc while captions are on: wider than the strip's
+   * diagonal, √(320² + 28²) ≈ 321 (PILL.rimDisc only covers the small
+   * capsule). Sized whenever captions are on, not when the strip opens, so
+   * the bigger disc is rasterised by the start-up rehearsal, not the first
+   * word.
+   */
+  rimDisc: 330,
+} as const
+
+/** The looks whose capsule can become the caption strip: the bars-and-badge ones. */
+export function supportsCaption(look: PillLook): boolean {
+  return look === 'island' || look === 'lantern'
+}
+
+/**
+ * What the caption strip is doing: words arriving, the text being finished
+ * (transcribing, polishing), or settling into the inserted text.
+ */
+export type CaptionPhase = 'live' | 'working' | 'settle'
+
+/**
  * Every look's working size, and the word its polishing step uses.
  *
  * The states, springs and timings are shared; what changes is how much
@@ -397,6 +458,8 @@ export interface PillVisual {
   recording: boolean
   ariaLabel: string
   announce: boolean
+  /** The capsule is the caption strip (see {@link CAPTION}). */
+  caption: CaptionPhase | null
 }
 
 /**
@@ -409,7 +472,22 @@ export function describePill(
   event: DictationEvent,
   recording = false,
   look: PillLook = 'island',
+  caption: CaptionPhase | null = null,
 ): PillVisual {
+  const base = describeState(event, recording, look)
+  if (!caption || !supportsCaption(look)) return base
+  const strip = { width: CAPTION.width, height: CAPTION.height, caption, timer: false }
+  // Settling, the words are the whole statement: no bars, no light, no label.
+  if (caption === 'settle') {
+    return { ...base, ...strip, shape: 'step', lit: false, tone: null, glyph: null, label: '' }
+  }
+  // Transcribing and polishing alike: the ripple where the bars were, and the
+  // line dimmed (bar.css). The step's word would have nowhere to go.
+  if (caption === 'working') return { ...base, ...strip, shape: 'ripple', glyph: null, label: '' }
+  return { ...base, ...strip }
+}
+
+function describeState(event: DictationEvent, recording: boolean, look: PillLook): PillVisual {
   const words = describeWords(event)
   const size = PILL_LOOKS[look]
   const working = { width: size.width, height: size.height }
@@ -424,6 +502,7 @@ export function describePill(
     recording,
     ariaLabel: words.ariaLabel,
     announce: words.announce,
+    caption: null,
   } satisfies Partial<PillVisual>
 
   switch (event.state) {
@@ -837,10 +916,14 @@ export class BarPresenter {
   #latest: DictationEvent = { state: 'idle' }
   #momentary: { event: DictationEvent; until: number } | null = null
 
-  receive(event: DictationEvent, now: number): void {
+  /**
+   * `heldFrom` delays the start of a momentary hold: the ✓ waits for a live
+   * caption to finish settling, and is then held for its full time.
+   */
+  receive(event: DictationEvent, now: number, heldFrom = now): void {
     const hold = holdMsFor(event)
     if (hold > 0) {
-      this.#momentary = { event, until: now + hold }
+      this.#momentary = { event, until: Math.max(now, heldFrom) + hold }
       // The machine settles to idle when it emits a momentary event, but it
       // does NOT emit that idle — `RESTING_STATE` moves silently. Without this
       // line the presenter would fall back to the stale pre-momentary event

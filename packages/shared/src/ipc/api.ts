@@ -59,6 +59,8 @@ export interface MurmurApi {
     onLevel(listener: (event: Evt<'audio.level'>) => void): Unsubscribe
     /** Live caption text from a streaming speech model. */
     onPartial(listener: (event: Evt<'dictation.partial'>) => void): Unsubscribe
+    /** The inserted text beside its raw transcript, for the caption's settle. */
+    onFinal(listener: (event: Evt<'dictation.final'>) => void): Unsubscribe
     cancel(): Promise<void>
     startHandsFree(): Promise<void>
     stopHandsFree(): Promise<void>

@@ -30,6 +30,7 @@ describe('SettingsSchema', () => {
       pillLook: 'island',
       barFlourish: true,
       livePartials: false,
+      streamingRedecode: false,
       sttModelId: null,
       polishModelId: null,
       externalEndpoint: null,

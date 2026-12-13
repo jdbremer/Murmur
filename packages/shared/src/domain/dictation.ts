@@ -210,6 +210,11 @@ export type AudioFrame = z.infer<typeof AudioFrameSchema>
 export const MOMENTARY_HOLD_MS = Object.freeze({
   inserted: 900,
   error: 2_500,
+  /**
+   * A dictation that showed live captions settles its words into the inserted
+   * text before the ✓, which then gets its full `inserted` hold.
+   */
+  captionSettle: 1_100,
 })
 
 /**

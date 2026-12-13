@@ -56,9 +56,17 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
     polish: ModelRef
     cases: { name: string; wav: string; pauseMs?: number }[]
     temperatures?: ('cold' | 'warm')[]
-    modes?: ('batch' | 'overlap')[]
+    /**
+     * `redecode` is `overlap` with the accuracy pass on: a streaming STT model
+     * plus `offline` decoding the whole recording again at release.
+     */
+    modes?: ('batch' | 'overlap' | 'redecode')[]
     /** Where the built ONNX host is, for an `onnx-runtime` STT model. */
     onnxHostDirectory?: string
+    /** The offline model for `redecode` (an `onnx-runtime` one). */
+    offline?: ModelRef
+    /** Default `rewrite`. */
+    polishingLevel?: 'clean' | 'rewrite'
   }
   const output = resolve(process.env['MURMUR_LATENCY_OUTPUT'] ?? '.agent/latency-eval/results.json')
   const profile: StyleProfile = {
@@ -81,9 +89,16 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
         })
       : new WhisperCppEngine(options)
   const results: Record<string, unknown>[] = []
+  const level = config.polishingLevel ?? 'rewrite'
+  const offline = config.offline
+    ? new OnnxRuntimeEngine({
+        hostDirectory: resolve(config.onnxHostDirectory ?? 'apps/desktop/out/main'),
+        log: createNullLogger(),
+      })
+    : null
   const request = (text: string) => ({
     ...buildPolishPrompt({
-      level: 'rewrite',
+      level,
       transcript: text,
       profile,
       dictionary: [],
@@ -95,6 +110,11 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
   try {
     await stt.load(config.stt, { language: 'en', vocabulary: [] })
     expect(stt.status().state).toBe('ready')
+    if (offline && config.offline) {
+      await offline.load(config.offline, { language: 'en', vocabulary: [] })
+      expect(offline.status().state).toBe('ready')
+      await offline.transcribe(readPcm(config.cases[0]!.wav), { language: 'en', vocabulary: [] })
+    }
     // Pay the STT engine's first inference setup before either measured path.
     await stt.transcribe(readPcm(config.cases[0]!.wav), { language: 'en', vocabulary: [] })
     for (const entry of config.cases) {
@@ -151,6 +171,7 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
                 machine,
                 stt: () => stt,
                 polish: () => polish,
+                offlineStt: () => offline,
                 runStt: (work, signal) => queue.submit('interactive', work, signal),
                 audio: { start() {}, stop() {}, release() {} },
                 injector: {
@@ -159,10 +180,11 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
                 },
                 settings: () => ({
                   language: 'en',
-                  polishingLevel: 'rewrite',
+                  polishingLevel: level,
                   sttModelId: config.stt.modelId,
                   polishModelId: config.polish.modelId,
                   micDeviceId: null,
+                  streamingRedecode: mode === 'redecode',
                 }),
                 dictionary: () => [],
                 applyDictionary: (text) => ({ text, replacements: 0 }),
@@ -225,5 +247,6 @@ it('replays speech at real cadence and compares release-to-ready with batch proc
     }
   } finally {
     await stt.dispose()
+    await offline?.dispose()
   }
 })

@@ -85,6 +85,11 @@ export interface OrchestratorDeps {
   audio: AudioController
   /** Current settings snapshot, read fresh at the start of each utterance. */
   settings(): OrchestratorSettings
+  /**
+   * The offline model kept beside a streaming one for the accuracy pass
+   * (settings: streamingRedecode), when it is loaded and ready.
+   */
+  offlineStt?(): SttEngine | null
   /** Enabled dictionary entries, for biasing and the polish prompt. */
   dictionary(): readonly DictionaryEntry[]
   /**
@@ -157,6 +162,12 @@ export interface OrchestratorSettings {
   sttModelId: string | null
   polishModelId: string | null
   micDeviceId: string | null
+  /**
+   * With a streaming model, decode the whole recording again at release with
+   * the offline model ({@link OrchestratorDeps.offlineStt}) and polish that
+   * instead of the streamed text. Slower, more accurate; off by default.
+   */
+  streamingRedecode?: boolean
 }
 
 export interface AudioController {
@@ -178,6 +189,12 @@ export interface OrchestratorEvents {
    * streaming speech model produces these; the text only ever grows.
    */
   partial: [string]
+  /**
+   * The words about to be inserted, beside the raw transcript they came
+   * from, so the Bar can settle its live caption into them. Emitted just
+   * before insertion, every dictation.
+   */
+  final: [{ raw: string; text: string }]
 }
 
 type Phase = 'idle' | 'listening' | 'transcribing' | 'polishing' | 'inserting'
@@ -382,11 +399,18 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       },
     })
     if (stream) {
+      const offline = context.settings.streamingRedecode ? this.#deps.offlineStt?.() : null
       streaming = new StreamingTranscriber({
         stream,
         buffer: this.#buffer,
         signal,
         fallback: (pcm, requestSignal) => this.#transcribe(context, pcm, requestSignal),
+        ...(offline
+          ? {
+              redecode: (pcm: Float32Array, requestSignal: AbortSignal) =>
+                this.#transcribeOffline(context, offline, pcm, requestSignal),
+            }
+          : {}),
         onSpeech: () => this.#speculation.cancel(),
         onPause: speculate,
         observe: context.latency.observer('stt'),
@@ -731,6 +755,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       formality: this.#deps.styleFor(context.category).formality,
     })
 
+    this.emit('final', { raw: rawText, text: finalText })
+
     // -- insert ------------------------------------------------------------
     this.#phase = 'inserting'
     this.#deps.machine.startInserting()
@@ -983,6 +1009,38 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       observe(signal.aborted ? 'cancelled' : 'failed')
       throw error
     })
+  }
+
+  /**
+   * The accuracy pass: the whole recording through the offline model, beside
+   * (not instead of) the stream's own tail. Not queued behind other STT work:
+   * it runs in its own process, and the stream it replaces was not queued
+   * either.
+   */
+  #transcribeOffline(
+    context: UtteranceContext,
+    engine: SttEngine,
+    pcm: Float32Array,
+    signal: AbortSignal,
+  ): Promise<Transcript> {
+    const observe = context.latency.observer('stt')
+    observe('started')
+    return engine
+      .transcribe(pcm, {
+        language: context.settings.language,
+        vocabulary: [...this.#deps.dictionary().map((entry) => entry.term), ...context.code.terms],
+        signal,
+      })
+      .then(
+        (result) => {
+          observe('completed')
+          return result
+        },
+        (error: unknown) => {
+          observe(signal.aborted ? 'cancelled' : 'failed')
+          throw error
+        },
+      )
   }
 
   #polishRequest(context: UtteranceContext, text: string): PolishRequest | null {

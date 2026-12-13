@@ -115,17 +115,78 @@ The STT wait is now under 125 ms on every passage and does not grow with length,
 
 **Caught by this rig, fixed.** The first streaming run returned empty transcripts. The export's `config.json` had no mel band edges, and an undefined edge makes every filter NaN, so every frame decoded to blank, with no error anywhere. The export now writes `fMin`/`fMax` and the host defaults them to NeMo's full band.
 
+## Insert once, polish once
+
+Streaming changes what the user sees while speaking, not what reaches the target app. Partials go only to the Bar (`dictation.partial`, and only with Live captions on). Nothing is typed into the focused app until release, and then it is inserted once, exactly as today (`injector.insert(finalText)` in `orchestrator.ts`).
+
+The final polish still runs at release over the whole utterance. The speculative polishes at pauses are a cache: `SpeculativePolisher` reuses one only when its request matches the final request exactly, so a self-correction late in the paragraph ("…on Tuesday, no, Wednesday") still reaches a polish call that sees every earlier sentence. The polish goes through the same `PolishEngine` request as before (`#polishRequest` / `#finalPolish`), with nothing streaming-specific in it, so the grammar-constrained Clean level from the edit-lattice work plugs in without changes here.
+
+## Polish budget: Gemma 4 E2B or E4B, Clean or Rewrite
+
+Same rig and the same seven passages (150 ms tail), now with Gemma 4 E2B and E4B (Q4_0 QAT, the catalog's pinned files, warm) at Clean and Rewrite. One run per case, medians over seven passages. "Polish" is ready minus STT, so it includes any speculative reuse. The 241 ms "saved" on E4B Clean is polish-time noise (STT saved only 69 ms); trust the STT column for what streaming itself gives back.
+
+| Polish       | Parakeet overlap: ready / STT / polish | Nemotron streaming: ready / STT / polish |  Saved |
+| ------------ | -------------------------------------: | ---------------------------------------: | -----: |
+| E2B, Clean   |                     852 / 130 / 721 ms |                        784 / 92 / 692 ms |  68 ms |
+| E2B, Rewrite |                     846 / 152 / 704 ms |                        831 / 94 / 740 ms |  15 ms |
+| E4B, Clean   |                   1500 / 154 / 1347 ms |                      1259 / 85 / 1168 ms | 241 ms |
+| E4B, Rewrite |                   1337 / 157 / 1180 ms |                      1328 / 89 / 1230 ms |   9 ms |
+
+**Verdict.** Streaming takes the STT tail from 130–157 ms to 85–94 ms: it saves 40–70 ms, which is everything recognition can give back, because today's pause-and-segment path has already hidden most of it. E4B costs 450–600 ms more polish than E2B on the same passages, so it does not fit in the time streaming saves. Nemotron with E4B is 1259–1328 ms against today's 846–852 ms, about 0.4–0.5 s slower. Rewrite costs about the same as Clean on E2B (704 vs 721 ms on Parakeet, 740 vs 692 ms on Nemotron), so it already fits in today's budget, with or without streaming. Defaults unchanged.
+
+For quality (stitch scorer, the same seven passages; WER of the polished text against the script):
+
+| Polish         | Parakeet: WER / false stops | Nemotron: WER / false stops | Nemotron + accuracy pass |
+| -------------- | --------------------------: | --------------------------: | -----------------------: |
+| Raw, no polish |                   0.7% / 16 |                    1.4% / 0 |                0.7% / 13 |
+| E2B, Clean     |                    2.9% / 5 |                    2.9% / 0 |                 2.9% / 3 |
+| E2B, Rewrite   |                    3.6% / 6 |                    3.6% / 1 |                 3.6% / 5 |
+| E4B, Clean     |                    0.7% / 1 |                    2.9% / 0 |                 0.7% / 1 |
+| E4B, Rewrite   |                    4.0% / 4 |                    4.0% / 1 |                 4.3% / 3 |
+
+E4B Clean is the only cell that is clearly better, and only from Parakeet's text. Rewrite's WER is higher by design (it rewords). Seven passages are too few to rank the polish levels on: read this table for false stops, not for WER.
+
+## The accuracy pass: re-check with Parakeet at release
+
+Settings → _Re-check with Parakeet at release_ (`streamingRedecode`, off by default; it does nothing unless the speech model streams). When it is on, the coordinator also loads Parakeet v3 int8 as a second ONNX engine (`REDECODE_MODEL_ID`, `offlineStt()`). At release, `StreamingTranscriber` starts a whole-recording decode with it and finishes the stream at the same time. It polishes Parakeet's text when that decode succeeds, the stream's text otherwise, and a plain transcription if both fail. Insertion is still once, at release.
+
+- **Latency:** STT at release goes from ~90 ms to ~1.1 s (median 1097–1124 ms over the four polish settings), so release→ready grows by about 1.0–1.1 s: 784 → 1873 ms on E2B Clean. It is a whole-recording decode, so it grows with the length of the dictation.
+- **WER gap, streamed vs offline:** pooled over the eval sets 9.14% vs 8.23% (0.9 points), mean of sets 11.07% vs 10.44%, passages 0.79% vs 0.69%. On the seven latency passages, raw text 1.4% vs 0.7%, and after polishing the two are equal at E2B (2.9% Clean, 3.6% Rewrite).
+- **The catch:** Parakeet's text brings back Parakeet's false stops: 13 on the seven passages against the stream's 0. The polish removes most of them, but 3–5 remain at E2B where the stream had 0–1.
+
+So the pass buys about a point of raw WER, and nothing measurable after polish at E2B, for a second of waiting and a second 0.6 B model in memory. It looks worth having only for long, jargon-heavy dictation with no polish. A cheaper version would run Parakeet's pause-and-segment alongside the stream during recording, so the re-check at release is only the last segment (~130–160 ms, as in today's path). That would double the compute while speaking; not built.
+
+## The live-caption Island
+
+With Live captions on and the Island or Lantern look, the pill becomes a caption strip while it listens (`CaptionLine.tsx`, `caption-text.ts`; geometry in `visual.ts` `CAPTION`):
+
+- **Shape.** The capsule springs from the Island's 112 × 24 to a 320 × 28 strip on the pill's own width/height springs (`spring.ts`). It stays true black, with the spectrum moved to the left end and the words on the right. The iridescent rim stays lit only while listening. Its turning disc is 330 px whenever captions are on (`CAPTION.rimDisc`), so it reaches the strip's ends.
+- **Words.** One line in a fixed-width box with `contain: strict`, laid out once, so a new word re-lays out one short line of text and never the pill. Once the line overflows, it stays anchored on its newest word, and each word slides the line along on a spring: a FLIP, one layout read per word, then compositor transforms. The oldest words leave through a 16 px mask fade. The trailing word, the only one the transducer may still extend ("Kuber" → "Kubernetes"), shimmers. Everything before the last space is final and solid.
+- **Working.** Transcribing and polishing keep the strip, dim the line and show the ripple where the spectrum was.
+- **Settle.** At release, main sends `dictation.final` with the raw and inserted text. `settleTokens` aligns the two (LCS over words and punctuation marks). The words the polish removed fade (0–160 ms). The polished line takes over with every kept word drawn where it sat in the raw line, so the swap is invisible except for a recased letter. The kept words then slide to their new places (150–570 ms, WAAPI transforms), and the added punctuation and words drop in, staggered, from 320 ms. The strip holds 1.1 s (`MOMENTARY_HOLD_MS.captionSettle`), then shrinks back to the ✓. Main extends the hide timer by the same amount.
+- **Rasterised ahead.** The caption layer is mounted for as long as captions are on, at `DORMANT_OPACITY` when not in use. The start-up rehearsal plays the strip's live, working and settle phases, and runs again when captions are switched on.
+- **Reduce Motion.** No shimmer, slide or drop: the text changes in place.
+
+**Dropped frames.** Measured in the built app (Playwright `_electron`, an in-page rAF gap logger with a `MessageChannel` probe for main-thread busy time; no CDP tracing). The run drives a full dictation: listening with 30 Hz levels and a new partial every 280 ms, transcribing, polishing, final, inserted. Five runs each way, on a 120 Hz display (8.3 ms frames):
+
+| Captions | Frames | Gaps > 12.5 ms | Worst gap | Busy p99 / max |
+| -------- | -----: | -------------: | --------: | -------------: |
+| On       |   5531 |              1 |   15.5 ms |   2.0 / 4.9 ms |
+| Off      |   5518 |              5 |   17.6 ms |  2.0 / 11.1 ms |
+
+The caption strip drops no more frames than the plain pill. Its worst main-thread frame is the settle's one-off measurement (4.9 ms). The one gap with captions on came during the settle.
+
 ## The prototype
 
 - **Export** — `scripts/models/export_nemotron_streaming.py`: the encoder as an explicit-state step graph, decoder and joint as Parakeet's, block-wise int8. fp32 is token-identical to `transformers`' streaming `generate()` on 9/9 checks (3 clips × 3 latencies); int8 on 8/9, one word different at 1120 ms. Details in `scripts/models/export-nemotron-streaming.md`.
 - **Host** — `engines/stt/onnx/cache-aware-stream.ts` keeps the caches and the RNN-T state between chunks; `streaming-mel.ts` computes log-mel frames as audio arrives (pinned against the batch featurizer to 1e-3). The ONNX host gains four protocol messages, `stream-start`, `stream-push` (no reply), `stream-finish` and `stream-cancel`, and pushes `partial` messages when the text grows. A model whose files include `encoder-streaming` is the new `cache-aware-rnnt` family; it also transcribes whole recordings the ordinary way (at 1120 ms chunks), so the file-transcription and Ask paths work unchanged.
 - **Orchestrator** — when the loaded engine can open a stream, `StreamingTranscriber` replaces `IncrementalTranscriber`: every captured frame (and the pre-roll) goes to the stream, pauses still start the speculative polish, and release waits only for the tail. If the stream fails for any reason, the recording is transcribed whole, so streaming can make dictation faster but never lose it.
-- **Bar** — Settings → _Live captions_ (`livePartials`, off by default) shows the words above the pill as they are recognised. A fixed-size box with `contain: strict` and absolute position, so a new word cannot move the pill; hidden at the pill's dormant opacity rather than 0, so its layer stays rasterised; only opacity animates. Text is bottom-anchored with one background per line, so the newest words are always on the last line and the oldest leave under a fade. Pill style only; the corner orb has no room for text.
+- **Bar** — Settings → _Live captions_ (`livePartials`, off by default): the live-caption Island above. Island and Lantern looks only; the other looks, and the corner orb, have no room for a line of text and stay as they are.
 - **Final punctuation** — the model never closes the last sentence of a stream, even after two seconds of silence; it punctuates a sentence end only once it hears the next sentence begin. `engines/stt/final-punctuation.ts` closes it with `?` when the sentence opens like a question (including an inverted clause after a comma: "If I hosted this myself, would I…"), `.` otherwise.
 
 ## Not done
 
 - **No catalog entry.** The int8 files (892 MB, about Parakeet v3's size) are not on a `models-nemotron-streaming` release, so nothing can download them. Adding one is the step that makes this usable outside a development build: release the five files, record their SHA-256s, licence "NVIDIA Open Model License", origin NVIDIA / US.
 - **Stream and queue.** The stream bypasses the STT queue that serialises interactive and background transcription. While a dictation streams, a background file transcription on the same host interleaves with it. Fine for a prototype; a shipped version should hold the queue for the stream's life.
-- **Not tried live.** The Bar caption is type-checked and its geometry is fixed by construction, but it has not been watched on a real dictation; the Bar motion rules (shader-compile stalls on new drawings) are reasoned about, not measured.
-- **Captions with a polishing model.** The caption shows raw recognition, then the pill's processing state while polish runs; the inserted text can differ from what was shown.
+- **Not tried with a real voice.** The caption strip was driven in the built app with synthetic events (states, levels, partials at speaking pace, final), measured and screenshotted, but not on a live dictation through the microphone.
+- **Accuracy pass is whole-recording.** See above: an incremental version would bring its release cost from ~1.1 s to ~0.15 s.

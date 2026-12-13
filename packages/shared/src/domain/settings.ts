@@ -413,6 +413,13 @@ const settingsFields = {
    * Off by default: it is a prototype (docs/streaming-stt-2026-12-13.md).
    */
   livePartials: z.boolean(),
+  /**
+   * The accuracy pass for a streaming speech model: at release, decode the
+   * whole recording again with Parakeet v3 (when it is downloaded) and polish
+   * that instead of the streamed text. Costs about a second of wait on a long
+   * dictation; docs/streaming-stt-2026-12-13.md has the numbers.
+   */
+  streamingRedecode: z.boolean(),
   /** Catalog id of the active STT model; `null` until onboarding picks one. */
   sttModelId: z.string().min(1).nullable(),
   /** Catalog id of the active polish model; `null` when polishing is off. */
@@ -498,6 +505,7 @@ export const SettingsSchema = z.object({
   pillLook: settingsFields.pillLook.default('island'),
   barFlourish: settingsFields.barFlourish.default(true),
   livePartials: settingsFields.livePartials.default(false),
+  streamingRedecode: settingsFields.streamingRedecode.default(false),
   sttModelId: settingsFields.sttModelId.default(null),
   polishModelId: settingsFields.polishModelId.default(null),
   externalEndpoint: settingsFields.externalEndpoint.default(null),
