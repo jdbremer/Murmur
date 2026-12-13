@@ -7,6 +7,7 @@ function key(request: PolishRequest): string {
     request.examples,
     request.userText,
     request.maxTokens,
+    request.lattice ? 'lattice' : 'free',
   ])
 }
 

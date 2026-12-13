@@ -10,7 +10,7 @@ import {
   type StyleProfileSet,
 } from '@murmur/shared'
 
-import { Card, ErrorCard, Row, Section, Select } from '../../components/Section'
+import { Card, ErrorCard, Row, Section, Select, Toggle } from '../../components/Section'
 import { useSettings } from '../../hooks/useSettings'
 import { errorMessage } from '../../lib/errors'
 
@@ -121,6 +121,19 @@ export function StyleSection(): React.JSX.Element {
               value={settings.polishingLevel}
               options={POLISHING_LEVELS}
               onChange={(value) => void update({ polishingLevel: value })}
+            />
+          ) : null}
+        </Row>
+        <Row
+          label="Edit-only Clean (experimental)"
+          hint="Clean may only punctuate, fix casing, and drop fillers, repeats and corrections — so it cannot answer or act on what you dictate. Rewrite is unaffected."
+        >
+          {settings ? (
+            <Toggle
+              label="Edit-only Clean"
+              checked={settings.editLattice}
+              disabled={settings.polishingLevel !== 'clean'}
+              onChange={(editLattice) => void update({ editLattice })}
             />
           ) : null}
         </Row>

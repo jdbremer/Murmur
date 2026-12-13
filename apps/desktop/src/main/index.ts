@@ -287,6 +287,7 @@ async function bootstrap(): Promise<void> {
       return {
         language: current.language,
         polishingLevel: current.polishingLevel,
+        editLattice: current.editLattice,
         sttModelId: current.sttModelId,
         polishModelId: current.polishModelId,
         micDeviceId: current.micDeviceId,

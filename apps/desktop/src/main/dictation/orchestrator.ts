@@ -23,11 +23,13 @@ import {
   buildPolishPrompt,
   checkCommandOutput,
   checkPolishOutput,
+  dictionaryTerms,
   maxCommandOutputTokens,
   maxOutputTokens,
   shouldSkipPolish,
 } from '../engines/polish/prompt'
 import type { PolishEngine, PolishRequest, SttEngine } from '../engines/types'
+import { buildEditLattice, type EditLattice } from '../engines/polish/lattice'
 import { wordsRemovedByPolish } from '../store/stats'
 import { categoryForBundleId, isMessagingApp } from './app-category'
 import { applyFileTags } from './code-context'
@@ -153,6 +155,8 @@ export interface OrchestratorDeps {
 export interface OrchestratorSettings {
   language: string
   polishingLevel: PolishingLevel
+  /** Clean through the edit lattice rather than free generation (polish/lattice.ts). */
+  editLattice?: boolean
   sttModelId: string | null
   polishModelId: string | null
   micDeviceId: string | null
@@ -968,6 +972,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     }
     const level = context.settings.polishingLevel
     if (level === 'off') return null
+    const lattice = this.#latticeFor(context.settings, level, text, context.code.terms)
     return {
       ...buildPolishPrompt({
         level,
@@ -978,7 +983,28 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         language: context.settings.language,
       }),
       maxTokens: maxOutputTokens(text),
+      ...(lattice ? { lattice } : {}),
     }
+  }
+
+  /**
+   * The edit lattice for this utterance, when the setting asks for one.
+   *
+   * Clean only. Rewrite exists to tighten phrasing, which is the free
+   * rephrasing the lattice rules out; it keeps free generation. An empty
+   * transcript — the prompt-warming request — gets none: there is nothing to
+   * constrain, and a grammar admitting only the empty string has no use.
+   */
+  #latticeFor(
+    settings: OrchestratorSettings,
+    level: PolishingLevel,
+    text: string,
+    extraSpellings: readonly string[],
+  ): EditLattice | null {
+    if (!settings.editLattice || level !== 'clean' || text.trim() === '') return null
+    return buildEditLattice(text, {
+      spellings: dictionaryTerms(this.#deps.dictionary(), 60, extraSpellings),
+    })
   }
 
   #preparePolish(context: UtteranceContext): void {
@@ -1089,6 +1115,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       language: settings.language,
     })
 
+    const lattice = this.#latticeFor(settings, level, rawText, [])
     const result = await this.#withTimeout(
       TIMEOUTS.polishMs,
       'polishing',
@@ -1097,6 +1124,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         examples: prompt.examples,
         userText: prompt.userText,
         maxTokens: maxOutputTokens(rawText),
+        ...(lattice ? { lattice } : {}),
       }),
     )
 

@@ -145,7 +145,10 @@ export class ChatClient {
    * One complete answer. Local SSE stays internal so first-token timing is
    * observable while callers still receive only a finished, validated response.
    */
-  async complete(request: PolishRequest): Promise<ChatCompletion> {
+  async complete(
+    request: PolishRequest,
+    options: { grammar?: string } = {},
+  ): Promise<ChatCompletion> {
     if (this.#options.streamCompletions) {
       const stream = this.stream({
         messages: toChatMessages(request),
@@ -153,6 +156,7 @@ export class ChatClient {
         signal: request.signal ?? AbortSignal.timeout(TIMEOUTS.sidecarRequestMs),
         strict: true,
         ...(request.onTiming ? { onTiming: request.onTiming } : {}),
+        ...(options.grammar ? { grammar: options.grammar } : {}),
       })
       let text = ''
       for (;;) {
@@ -177,6 +181,7 @@ export class ChatClient {
         stream: false,
         // Dictation is a latency product; it never deliberates.
         ...thinkingParams(false),
+        ...(options.grammar ? { grammar: options.grammar } : {}),
       }),
       signal: request.signal ?? AbortSignal.timeout(TIMEOUTS.sidecarRequestMs),
     })
@@ -228,6 +233,7 @@ export class ChatClient {
         max_tokens: request.maxTokens,
         stream: true,
         ...thinkingParams(request.thinking ?? false),
+        ...(request.grammar ? { grammar: request.grammar } : {}),
       }),
       signal: request.signal,
     })
@@ -316,6 +322,13 @@ export interface ChatStreamRequest {
   signal: AbortSignal
   onTiming?: InferenceObserver
   strict?: boolean
+  /**
+   * A GBNF grammar the output must match — llama.cpp's extension to the
+   * OpenAI API. Only the bundled server is sent one: an endpoint that does not
+   * know the field may ignore it silently, which is why lattice output is
+   * checked again after it comes back (see `enforceLattice`).
+   */
+  grammar?: string
 }
 
 export interface ChatStreamEnd {

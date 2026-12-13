@@ -390,6 +390,17 @@ const settingsFields = {
   /** BCP-47-ish tag, or `auto` where the model detects language natively. */
   language: z.string().min(2),
   polishingLevel: PolishingLevelSchema,
+  /**
+   * Polish Clean through the edit lattice instead of free generation.
+   *
+   * The lattice (apps/desktop/src/main/engines/polish/lattice.ts) compiles the
+   * transcript into every edit Clean may make — punctuation, casing, fillers,
+   * repeats, corrections, spoken commands — and constrains the model to those,
+   * so it cannot answer or obey what was dictated. Off by default while it is
+   * measured against free generation; Rewrite ignores it, because tightening
+   * is exactly the free rephrasing the lattice rules out.
+   */
+  editLattice: z.boolean(),
   /** Audio is memory-only unless the user opts in (PLAN §10.4). */
   audioRetention: RetentionPolicySchema,
   historyRetention: RetentionPolicySchema,
@@ -480,6 +491,7 @@ export const SettingsSchema = z.object({
   micDeviceId: settingsFields.micDeviceId.default(null),
   language: settingsFields.language.default('en'),
   polishingLevel: settingsFields.polishingLevel.default('clean'),
+  editLattice: settingsFields.editLattice.default(false),
   audioRetention: settingsFields.audioRetention.default(() => ({ mode: 'off' as const })),
   historyRetention: settingsFields.historyRetention.default(() => ({
     mode: 'days' as const,

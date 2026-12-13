@@ -59,3 +59,26 @@ Tune against one half of your archive and confirm on the other. The
 post-processing in `prompt.ts` reached 34/34 on the set it was written against
 and 37/40 on a disjoint set from the same speaker; without that second number
 the first one only says the patterns matched the examples they came from.
+
+## The edit lattice
+
+`lattice.test.ts` compares Clean through free generation with Clean through
+the edit lattice (`apps/desktop/src/main/engines/polish/lattice.ts`, the
+**Edit-only Clean** setting). It needs one `llama-server` with the polish model
+— Gemma 4 E2B is the default — and sends every case both ways, alternating
+which goes first:
+
+```bash
+PORT=18093 REPS=3 npx vitest run scripts/polish-eval/lattice.test.ts --reporter=verbose
+```
+
+`lattice-cases.json` carries hand-written Clean references, and for the
+injection cases the instruction words a faithful edit must keep. Reported per
+path: reference match (exact, and ignoring case and punctuation), how many
+injection outputs were still the speaker's words before the guard and after
+it, guard pass rate, and median decode time (llama-server's `predicted_ms`)
+for short and 300-word-plus dictations. Then how often the two paths agree
+exactly, with free-vs-free across repetitions as the noise floor.
+
+`CASES=` adds your own archive (exported as above) for agreement and latency;
+it has no references, and `OUT=` writes no archive text or output to disk.

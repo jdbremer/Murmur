@@ -12,6 +12,7 @@ import {
 import { classifyEndpoint } from '../../net/fetch'
 import { ChatClient, endpointWarnings } from './client'
 import { unwrapModelOutput, unwrapTranscript } from './prompt'
+import { enforceLattice } from './lattice'
 
 /**
  * Polishing against a user-supplied OpenAI-compatible endpoint (PLAN §7.1).
@@ -89,8 +90,13 @@ export class ExternalPolishEngine implements PolishEngine {
       // the warning for that ships in this engine's status, not in the client.
       fetchImpl: (url, init) => globalThis.fetch(url, init),
     })
+    // No grammar: an OpenAI-compatible endpoint has no standard way to take
+    // one, and one that ignores the field would pass for constrained. The
+    // lattice is applied after the fact instead — free output projected onto
+    // the nearest legitimate edit of what was said.
     const completion = await client.complete(request)
-    const text = unwrapModelOutput(completion.text, unwrapTranscript(request.userText))
+    const unwrapped = unwrapModelOutput(completion.text, unwrapTranscript(request.userText))
+    const text = request.lattice ? enforceLattice(request.lattice, unwrapped).text : unwrapped
     return { text, durationMs: Date.now() - started, truncated: completion.truncated }
   }
 
