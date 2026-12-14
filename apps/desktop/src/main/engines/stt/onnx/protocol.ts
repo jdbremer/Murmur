@@ -34,7 +34,56 @@ export interface OnnxUnloadRequest {
   id: number
 }
 
-export type OnnxRequest = OnnxLoadRequest | OnnxTranscribeRequest | OnnxUnloadRequest
+/**
+ * Open a streaming session (a `cache-aware-rnnt` model only). Replaces any
+ * session still open: there is one dictation at a time.
+ *
+ * `lookahead` is the right context in encoder frames, which sets the chunk:
+ * `(lookahead + 1) × 80 ms` of audio per encoder call.
+ */
+export interface OnnxStreamStartRequest {
+  type: 'stream-start'
+  id: number
+  streamId: number
+  lookahead: number
+}
+
+/**
+ * Audio for the open session. Fire-and-forget: no reply, so a dictation's
+ * frames never wait on a round trip. Text comes back as `partial` messages
+ * whenever it grows; a failure comes back on the `stream-finish` that follows.
+ */
+export interface OnnxStreamPushRequest {
+  type: 'stream-push'
+  /** Unused, present so every request carries one. */
+  id: number
+  streamId: number
+  pcm: ArrayBuffer
+  sampleCount: number
+}
+
+/** End of audio: answered with `transcribed`, the whole utterance's text. */
+export interface OnnxStreamFinishRequest {
+  type: 'stream-finish'
+  id: number
+  streamId: number
+}
+
+/** Drop the session without decoding the rest. No reply. */
+export interface OnnxStreamCancelRequest {
+  type: 'stream-cancel'
+  id: number
+  streamId: number
+}
+
+export type OnnxRequest =
+  | OnnxLoadRequest
+  | OnnxTranscribeRequest
+  | OnnxUnloadRequest
+  | OnnxStreamStartRequest
+  | OnnxStreamPushRequest
+  | OnnxStreamFinishRequest
+  | OnnxStreamCancelRequest
 
 export interface OnnxReadyMessage {
   type: 'ready'
@@ -46,6 +95,18 @@ export interface OnnxReadyMessage {
 export interface OnnxOkMessage {
   type: 'ok'
   id: number
+  /** On `load`: whether the model can stream (see `stream-start`). */
+  streaming?: boolean
+}
+
+/**
+ * The open session's text so far. Only sent when it grew, and only ever by
+ * appending: a transducer does not revise a token once it has emitted it.
+ */
+export interface OnnxPartialMessage {
+  type: 'partial'
+  streamId: number
+  text: string
 }
 
 export interface OnnxTranscribedMessage {
@@ -65,9 +126,8 @@ export interface OnnxErrorMessage {
 }
 
 export type OnnxResponse =
-  OnnxReadyMessage | OnnxOkMessage | OnnxTranscribedMessage | OnnxErrorMessage
+  OnnxReadyMessage | OnnxOkMessage | OnnxTranscribedMessage | OnnxErrorMessage | OnnxPartialMessage
 
-/** Which model family a directory holds, from the files it contains. */
 /**
  * Which decode path a model needs.
  *
@@ -75,10 +135,12 @@ export type OnnxResponse =
  * single-graph CTC model, and any future CTC export would join it rather than
  * bring a fourth branch.
  */
-export type OnnxFamily = 'moonshine' | 'parakeet-tdt' | 'granite-ctc'
+export type OnnxFamily = 'moonshine' | 'parakeet-tdt' | 'granite-ctc' | 'cache-aware-rnnt'
 
 export function detectFamily(files: readonly string[]): OnnxFamily | null {
   const names = files.map((file) => file.toLowerCase())
+  // Before the transducer check below: it has a joint too.
+  if (names.some((name) => name.includes('encoder-streaming'))) return 'cache-aware-rnnt'
   if (names.some((name) => name.includes('decoder_model_merged'))) return 'moonshine'
   if (names.some((name) => name.includes('joint') || name.includes('encoder-model'))) {
     return 'parakeet-tdt'

@@ -43,6 +43,7 @@ import type { InjectionResult, TextInjector } from './injector'
 import type { DictationStateMachine } from './state-machine'
 import { DictationLatency } from './latency'
 import { IncrementalTranscriber } from './incremental-transcriber'
+import { StreamingTranscriber } from './streaming-transcriber'
 import { SpeculativePolisher } from './speculative-polisher'
 import { PolishRate, isColdPolish, polishBudgetMs } from './polish-budget'
 
@@ -91,6 +92,11 @@ export interface OrchestratorDeps {
   audio: AudioController
   /** Current settings snapshot, read fresh at the start of each utterance. */
   settings(): OrchestratorSettings
+  /**
+   * The offline model kept beside a streaming one for the accuracy pass
+   * (settings: streamingRedecode), when it is loaded and ready.
+   */
+  offlineStt?(): SttEngine | null
   /** Enabled dictionary entries, for biasing and the polish prompt. */
   dictionary(): readonly DictionaryEntry[]
   /**
@@ -187,6 +193,12 @@ export interface OrchestratorSettings {
   sttModelId: string | null
   polishModelId: string | null
   micDeviceId: string | null
+  /**
+   * With a streaming model, decode the whole recording again at release with
+   * the offline model ({@link OrchestratorDeps.offlineStt}) and polish that
+   * instead of the streamed text. Slower, more accurate; off by default.
+   */
+  streamingRedecode?: boolean
 }
 
 export interface AudioController {
@@ -203,6 +215,17 @@ export interface AudioController {
 export interface OrchestratorEvents {
   /** Emitted when a dictation completes successfully. */
   completed: [DictationRecord]
+  /**
+   * The words recognised so far, while the user is still speaking. Only a
+   * streaming speech model produces these; the text only ever grows.
+   */
+  partial: [string]
+  /**
+   * The words about to be inserted, beside the raw transcript they came
+   * from, so the Bar can settle its live caption into them. Emitted just
+   * before insertion, every dictation.
+   */
+  final: [{ raw: string; text: string }]
 }
 
 type Phase = 'idle' | 'listening' | 'transcribing' | 'polishing' | 'inserting'
@@ -259,7 +282,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    * `processing` with no error — the dead end PLAN §15.1 forbids.
    */
   #runId = 0
-  #incremental: IncrementalTranscriber | null = null
+  #incremental: IncrementalTranscriber | StreamingTranscriber | null = null
   readonly #speculation = new SpeculativePolisher()
   /** This machine's measured decode speed, for scaling the polish budget. */
   readonly #polishRate = new PolishRate()
@@ -395,39 +418,70 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#abort = new AbortController()
     const context = this.#context
     const signal = this.#abort.signal
-    this.#incremental = new IncrementalTranscriber({
-      buffer: this.#buffer,
-      signal,
-      transcribe: (pcm, requestSignal, preceding) =>
-        this.#transcribe(context, pcm, requestSignal, preceding),
-      // ONNX decoders' cost grows with the audio, so they decode each segment once.
-      windowMs: context.sttEngine.id === 'whisper-cpp' ? DICTATION_STREAM.windowMs : 0,
-      // whisper-server walks long audio in its own windows; the rest cannot.
-      ...(context.sttEngine.id === 'whisper-cpp' ? {} : { maxDecodeMs: 25_000 }),
-      onSpeech: () => this.#speculation.cancel(),
-      onPartial: (text) => {
-        if (signal.aborted || this.#phase !== 'listening') return
-        const engine = this.#deps.polish()
-        const raw = this.#deps.applyDictionary(text.trim()).text.trim()
-        if (
-          !engine?.prepare ||
-          raw.length > DICTATION_STREAM.maxSpeculativeChars ||
-          shouldSkipPolish(raw, context.settings.polishingLevel)
+    const speculate = (text: string): void => {
+      if (signal.aborted || this.#phase !== 'listening') return
+      const engine = this.#deps.polish()
+      const raw = this.#deps.applyDictionary(text.trim()).text.trim()
+      if (
+        !engine?.prepare ||
+        raw.length > DICTATION_STREAM.maxSpeculativeChars ||
+        shouldSkipPolish(raw, context.settings.polishingLevel)
+      )
+        return
+      const request = this.#polishRequest(context, raw)
+      if (request)
+        this.#speculation.start(
+          engine,
+          {
+            ...request,
+            onTiming: context.latency.observer('speculative'),
+          },
+          signal,
+          this.#polishBudget(engine, request.maxTokens),
         )
-          return
-        const request = this.#polishRequest(context, raw)
-        if (request)
-          this.#speculation.start(
-            engine,
-            {
-              ...request,
-              onTiming: context.latency.observer('speculative'),
-            },
-            signal,
-            this.#polishBudget(engine, request.maxTokens),
-          )
+    }
+    // A streaming model transcribes as the user speaks; anything else is
+    // decoded a segment at a time, at the pauses.
+    let streaming: StreamingTranscriber | null = null
+    const stream = context.sttEngine.openStream?.({
+      onPartial: (text) => {
+        if (signal.aborted || !streaming) return
+        streaming.update(text)
+        this.emit('partial', text.trim())
       },
     })
+    if (stream) {
+      const offline = context.settings.streamingRedecode ? this.#deps.offlineStt?.() : null
+      streaming = new StreamingTranscriber({
+        stream,
+        buffer: this.#buffer,
+        signal,
+        fallback: (pcm, requestSignal) => this.#transcribe(context, pcm, requestSignal),
+        ...(offline
+          ? {
+              redecode: (pcm: Float32Array, requestSignal: AbortSignal) =>
+                this.#transcribeOffline(context, offline, pcm, requestSignal),
+            }
+          : {}),
+        onSpeech: () => this.#speculation.cancel(),
+        onPause: speculate,
+        observe: context.latency.observer('stt'),
+      })
+    }
+    this.#incremental =
+      streaming ??
+      new IncrementalTranscriber({
+        buffer: this.#buffer,
+        signal,
+        transcribe: (pcm, requestSignal, preceding) =>
+          this.#transcribe(context, pcm, requestSignal, preceding),
+        // ONNX decoders' cost grows with the audio, so they decode each segment once.
+        windowMs: context.sttEngine.id === 'whisper-cpp' ? DICTATION_STREAM.windowMs : 0,
+        // whisper-server walks long audio in its own windows; the rest cannot.
+        ...(context.sttEngine.id === 'whisper-cpp' ? {} : { maxDecodeMs: 25_000 }),
+        onSpeech: () => this.#speculation.cancel(),
+        onPartial: speculate,
+      })
     context.latency.mark('capture', 'requested')
     this.#deps.audio.start(settings.micDeviceId)
     this.#deps.machine.startListening(this.#handsFree, selection !== null)
@@ -833,6 +887,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       snippetExpansions: expansion.expansions,
       wordsCleaned: wordsRemovedByPolish(rawText, polishedText),
     }
+    this.emit('final', { raw: rawText, text: finalText })
 
     // -- insert ------------------------------------------------------------
     // The frontmost app was read at hotkey-down and never again, so a ⌘-Tab
@@ -1119,6 +1174,38 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     })
   }
 
+  /**
+   * The accuracy pass: the whole recording through the offline model, beside
+   * (not instead of) the stream's own tail. Not queued behind other STT work:
+   * it runs in its own process, and the stream it replaces was not queued
+   * either.
+   */
+  #transcribeOffline(
+    context: UtteranceContext,
+    engine: SttEngine,
+    pcm: Float32Array,
+    signal: AbortSignal,
+  ): Promise<Transcript> {
+    const observe = context.latency.observer('stt')
+    observe('started')
+    return engine
+      .transcribe(pcm, {
+        language: context.settings.language,
+        vocabulary: [...this.#deps.dictionary().map((entry) => entry.term), ...context.code.terms],
+        signal,
+      })
+      .then(
+        (result) => {
+          observe('completed')
+          return result
+        },
+        (error: unknown) => {
+          observe(signal.aborted ? 'cancelled' : 'failed')
+          throw error
+        },
+      )
+  }
+
   #polishRequest(context: UtteranceContext, text: string): PolishRequest | null {
     if (context.mode === 'command' && context.selection) {
       return {
@@ -1243,6 +1330,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#releasePolish?.()
     this.#releasePolish = null
     this.#speculation.cancel()
+    if (this.#incremental instanceof StreamingTranscriber) this.#incremental.cancel()
     this.#incremental = null
   }
 

@@ -1170,3 +1170,179 @@ body {
     opacity: 1;
   }
 }
+
+/*
+ * The live-caption Island (CaptionLine.tsx, CAPTION in visual.ts). The
+ * capsule springs open to the strip; the spectrum steps to its leading end on
+ * the compositor, and the words sit in a fixed-width, strictly contained box
+ * after it. The step's word and the timer stand aside: the line is the
+ * statement.
+ */
+.pill[data-caption] .pill-canvas {
+  /* CAPTION.barsShift */
+  transform: translateX(-119px);
+}
+
+.pill[data-caption][data-badge] .pill-canvas {
+  /* CAPTION.barsShiftBadge */
+  transform: translateX(-106px);
+}
+
+.pill[data-caption] .pill-row,
+.pill[data-caption] .pill-timer[data-on='true'] {
+  opacity: 0;
+}
+
+/* Captions on: a rim disc that reaches the strip's ends (CAPTION.rimDisc). */
+.pill[data-captions] .pill-rim-iri {
+  width: 330px;
+  height: 330px;
+  margin: -165px 0 0 -165px;
+}
+
+.pill-caption {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  contain: strict;
+  pointer-events: none;
+  transition: opacity 220ms ease-out;
+  /* The line's older words leave through a fade, not a hard edge. */
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 16px);
+  mask-image: linear-gradient(to right, transparent 0, #000 16px);
+  font:
+    500 12.5px/28px -apple-system,
+    BlinkMacSystemFont,
+    'SF Pro Text',
+    sans-serif;
+  letter-spacing: -0.005em;
+  color: var(--pill-ink, #fff);
+}
+
+/* Appearing waits for the capsule to have opened most of the way. */
+.pill[data-caption] .pill-caption {
+  transition-delay: 90ms;
+}
+
+/*
+ * One line that never wraps. Narrower than the box, it fills the box and
+ * reads from the left; wider, the flex end keeps its newest word in view.
+ */
+.pill-caption-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  justify-content: flex-end;
+  white-space: pre;
+}
+
+.pill-caption-track {
+  flex: none;
+  display: inline-block;
+  min-width: 100%;
+  will-change: transform;
+}
+
+.pill-caption-layer[data-hidden='true'] {
+  opacity: 0;
+}
+
+/* Transcribing and polishing: the line dims while it is being finished. */
+.pill-caption[data-phase='working'] .pill-caption-layer[data-layer='live'] {
+  color: var(--pill-ink-soft, rgba(255, 255, 255, 0.64));
+  transition: color 200ms ease-out;
+}
+
+/* The word still arriving: the step label's own shimmer, kept subtle. */
+.pill-caption-tail[data-shimmer='true'] {
+  background: linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.55) 0 34%,
+      #fff 50%,
+      rgba(255, 255, 255, 0.55) 66% 100%
+    )
+    0 0 / 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: pill-shimmer 1.3s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+/* The settle: words, and the marks between them, each on its own layer. */
+.pill-caption-word {
+  display: inline-block;
+}
+
+.pill-caption-word > span {
+  display: inline-block;
+}
+
+/* Raw line: what the polish removed fades first, then the line hands over. */
+.pill-caption-layer[data-layer='raw'] {
+  animation: pill-caption-out 90ms 140ms linear both;
+}
+
+.pill-caption-layer[data-layer='raw'] [data-mark='gone'] {
+  animation: pill-caption-gone 160ms ease-out both;
+}
+
+/*
+ * Inserted line: takes over from the raw one with every kept word drawn
+ * where it was (CaptionLine's slideKeptWords), so the swap itself is
+ * invisible but for a recased letter; the marks and words the polish added
+ * drop in once the kept words have mostly arrived.
+ */
+.pill-caption-layer[data-layer='inserted'] {
+  animation: pill-caption-in 90ms 140ms linear both;
+}
+
+.pill-caption-layer[data-layer='inserted'] [data-mark='fresh']:not([data-moves]) {
+  animation: pill-caption-drop 300ms cubic-bezier(0.2, 1.3, 0.4, 1) both;
+  animation-delay: calc(320ms + var(--i, 0) * 24ms);
+}
+
+.pill-caption[data-reduced='true'] .pill-caption-layer[data-layer='raw'] {
+  animation: none;
+  opacity: 0;
+}
+
+.pill-caption[data-reduced='true'] .pill-caption-layer[data-layer='inserted'],
+.pill-caption[data-reduced='true'] [data-mark] {
+  animation: none;
+}
+
+@keyframes pill-caption-gone {
+  to {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+}
+
+@keyframes pill-caption-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes pill-caption-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pill-caption-drop {
+  from {
+    opacity: 0;
+    transform: translateY(-5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}

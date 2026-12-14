@@ -50,12 +50,21 @@ export interface EngineCoordinatorOptions {
   log?: Logger
 }
 
+/**
+ * The offline model the accuracy pass decodes with (settings:
+ * streamingRedecode): the catalog's most accurate English model, and the one
+ * docs/streaming-stt-2026-12-13.md measured against the streaming model.
+ */
+export const REDECODE_MODEL_ID = 'parakeet-tdt-0.6b-v3-int8'
+
 export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
   readonly #options: EngineCoordinatorOptions
   readonly #log: Logger
 
   #stt: SttEngine | null = null
   #polish: PolishEngine | null = null
+  /** The accuracy pass's offline model, in its own ONNX host process. */
+  #offline: OnnxRuntimeEngine | null = null
   #sttStatus: EngineStatus = createEnginesStatus().stt
   #polishStatus: EngineStatus = createEnginesStatus().polish
   #unsubscribeStt: (() => void) | null = null
@@ -113,6 +122,14 @@ export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
     return this.#stt
   }
 
+  /**
+   * The accuracy pass's offline model, when the setting is on and it is
+   * loaded. The orchestrator uses it only while the main model is streaming.
+   */
+  offlineStt(): SttEngine | null {
+    return this.#offline?.status().state === 'ready' ? this.#offline : null
+  }
+
   /** The polish engine, or `null` when polishing is off. */
   polish(): PolishEngine | null {
     return this.#polish
@@ -133,6 +150,37 @@ export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
     this.#sidecarCache = null
     await this.#applyStt(settings)
     await this.#applyPolish(settings)
+    await this.#applyOffline(settings)
+  }
+
+  /**
+   * Keep the offline model resident beside a streaming one, only while the
+   * accuracy pass is on. A second host process: the streaming session holds
+   * the first one's model, and two 0.6 B models fit in memory where reloading
+   * one at every release would not fit in the wait.
+   */
+  async #applyOffline(settings: Settings): Promise<void> {
+    const ref =
+      settings.streamingRedecode &&
+      !settings.sttEndpoint &&
+      settings.sttModelId !== REDECODE_MODEL_ID
+        ? this.#options.models.resolve(REDECODE_MODEL_ID)
+        : null
+    if (!ref || ref.engine !== 'onnx-runtime') {
+      const engine = this.#offline
+      this.#offline = null
+      if (engine) await engine.dispose()
+      return
+    }
+    this.#offline ??= new OnnxRuntimeEngine({ hostDirectory: this.#options.hostDirectory })
+    try {
+      await this.#offline.load(ref, {
+        language: settings.language,
+        vocabulary: this.#options.dictionary(),
+      })
+    } catch (error) {
+      this.#log.warn('the accuracy pass model did not load:', error)
+    }
   }
 
   // -- STT -----------------------------------------------------------------
@@ -272,6 +320,9 @@ export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
   async dispose(): Promise<void> {
     await this.#disposeStt()
     await this.#disposePolish()
+    const offline = this.#offline
+    this.#offline = null
+    if (offline) await offline.dispose()
     this.removeAllListeners()
   }
 

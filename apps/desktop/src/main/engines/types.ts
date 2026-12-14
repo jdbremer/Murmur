@@ -61,6 +61,25 @@ export interface UtteranceOptions {
 
 export type StatusListener = (status: EngineStatus) => void
 
+/**
+ * One utterance recognised while it is spoken (PLAN M5).
+ *
+ * Audio goes in as it is captured; `onPartial` hears the text whenever it
+ * grows, and `finish` waits only for the audio after the last push. A stream
+ * that failed reports it from `finish`, so the caller has one place to fall
+ * back to a batch decode.
+ */
+export interface SttStream {
+  push(frame: Float32Array): void
+  finish(signal: AbortSignal): Promise<Transcript>
+  cancel(): void
+}
+
+export interface SttStreamOptions {
+  /** The text so far, whenever it changes. Only ever extended, never revised. */
+  onPartial: (text: string) => void
+}
+
 export interface SttEngine {
   readonly id: ModelEngine | 'external'
   /**
@@ -72,6 +91,11 @@ export interface SttEngine {
    */
   load(model: ModelRef | null, options: SttOptions): Promise<void>
   transcribe(pcm: Float32Array, options: UtteranceOptions): Promise<Transcript>
+  /**
+   * A streaming session, when the loaded model is a streaming one; `null`
+   * otherwise, and the caller transcribes segments the batch way.
+   */
+  openStream?(options: SttStreamOptions): SttStream | null
   unload(): Promise<void>
   status(): EngineStatus
   onStatusChange(listener: StatusListener): () => void

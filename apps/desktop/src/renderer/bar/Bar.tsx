@@ -12,6 +12,7 @@ import type {
 } from '@murmur/shared'
 
 import { useReducedMotion } from '../hooks/useReducedMotion'
+import type { CaptionContent } from './CaptionLine'
 import { Nub } from './Nub'
 import { Capsule } from './Pill'
 import {
@@ -20,7 +21,10 @@ import {
   CLUSTER_SHADOW,
   describeCluster,
   describeNub,
+  CAPTION,
   describePill,
+  supportsCaption,
+  type CaptionPhase,
   HOVER_ZONE,
   isBarVisible,
   NUB,
@@ -83,6 +87,19 @@ export function Bar(): React.JSX.Element | null {
   useScheme(appearance)
   /** Brighten the light for a beat as listening starts (settings: barFlourish). */
   const [flourishEnabled, setFlourishEnabled] = useState(true)
+  /** Live captions from a streaming speech model (settings: livePartials). */
+  const [captionsEnabled, setCaptionsEnabled] = useState(false)
+  const [caption, setCaption] = useState('')
+  /** The last state received, so a new dictation can clear the old caption. */
+  const lastStateRef = useRef<DictationEvent['state']>('idle')
+  /**
+   * The settle at release: the text being inserted, and until when the strip
+   * holds it before the ✓. Its end is also kept for the event handler, which
+   * starts the ✓'s hold from it.
+   */
+  const [settling, setSettling] = useState<{ inserted: string; until: number } | null>(null)
+  const settleUntilRef = useRef(0)
+  const captionsRef = useRef(false)
   const [hovered, setHovered] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [devices, setDevices] = useState<AudioDevice[]>([])
@@ -117,7 +134,21 @@ export function Bar(): React.JSX.Element | null {
 
   useEffect(() => {
     const receive = (next: DictationEvent): void => {
-      presenter.current.receive(next, Date.now())
+      // A new dictation starts with an empty caption. Cleared here, as it
+      // begins, rather than as the last one ends: clearing at the end would
+      // empty the box while its fade-out was still on screen.
+      if (next.state === 'listening' && lastStateRef.current !== 'listening') {
+        setCaption('')
+        setSettling(null)
+        settleUntilRef.current = 0
+      }
+      if (next.state === 'error') {
+        setSettling(null)
+        settleUntilRef.current = 0
+      }
+      lastStateRef.current = next.state
+      // The ✓ waits for a settling caption, then gets its full hold.
+      presenter.current.receive(next, Date.now(), settleUntilRef.current)
       if (next.state === 'listening') levelRef.current = next.level
       if (next.state === 'idle') levelRef.current = 0
       settle(Date.now())
@@ -128,10 +159,27 @@ export function Bar(): React.JSX.Element | null {
     const unsubscribeLevel = window.murmur.dictation.onLevel(({ level }) => {
       levelRef.current = level
     })
+    let heard = ''
+    const unsubscribePartial = window.murmur.dictation.onPartial(({ text }) => {
+      if (lastStateRef.current !== 'listening' && lastStateRef.current !== 'processing') return
+      heard = text
+      setCaption(text)
+    })
+    // Main sends this just before it inserts. Only a dictation that showed
+    // words settles; one that never did goes straight to the ✓ as before.
+    const unsubscribeFinal = window.murmur.dictation.onFinal(({ text }) => {
+      if (!captionsRef.current || heard === '' || text.trim() === '') return
+      const until = Date.now() + CAPTION.settleMs
+      settleUntilRef.current = until
+      setSettling({ inserted: text, until })
+      heard = ''
+    })
 
     return () => {
       unsubscribeState()
       unsubscribeLevel()
+      unsubscribePartial()
+      unsubscribeFinal()
     }
   }, [settle])
 
@@ -143,6 +191,19 @@ export function Bar(): React.JSX.Element | null {
     return () => clearTimeout(timer)
   }, [deadline, settle])
 
+  // The settle ending hands the capsule to the ✓ the presenter has been holding.
+  useEffect(() => {
+    if (!settling) return
+    const timer = setTimeout(
+      () => {
+        setSettling(null)
+        settle(Date.now())
+      },
+      Math.max(16, settling.until - Date.now()),
+    )
+    return () => clearTimeout(timer)
+  }, [settling, settle])
+
   // -- settings + devices ---------------------------------------------------
   useEffect(() => {
     const apply = (settings: {
@@ -152,6 +213,7 @@ export function Bar(): React.JSX.Element | null {
       pillLook: PillLook
       appearance: Appearance
       barFlourish: boolean
+      livePartials: boolean
       micDeviceId: string | null
       hotkey: { key: HotkeyKey }
     }): void => {
@@ -162,6 +224,8 @@ export function Bar(): React.JSX.Element | null {
       setLook(settings.pillLook)
       setAppearance(settings.appearance)
       setFlourishEnabled(settings.barFlourish)
+      setCaptionsEnabled(settings.livePartials)
+      captionsRef.current = settings.livePartials
       setMicDeviceId(settings.micDeviceId)
       setHotkeyKey(settings.hotkey.key)
     }
@@ -197,7 +261,31 @@ export function Bar(): React.JSX.Element | null {
   }, [menuOpen])
 
   const showCluster = hovered || menuOpen
-  const visual = useMemo(() => describePill(event, recording, look), [event, recording, look])
+  // The capsule is the caption strip from the first word to the end of the
+  // settle; never under the hover buttons.
+  const captionPhase: CaptionPhase | null =
+    !captionsEnabled || !supportsCaption(look) || showCluster
+      ? null
+      : settling
+        ? 'settle'
+        : caption === ''
+          ? null
+          : event.state === 'listening'
+            ? 'live'
+            : event.state === 'processing' || event.state === 'inserting'
+              ? 'working'
+              : null
+  const visual = useMemo(
+    () => describePill(event, recording, look, captionPhase),
+    [event, recording, look, captionPhase],
+  )
+  const captionContent = useMemo<CaptionContent | null>(
+    () =>
+      captionsEnabled && supportsCaption(look)
+        ? { phase: captionPhase ?? 'live', text: caption, inserted: settling?.inserted ?? null }
+        : null,
+    [captionsEnabled, look, captionPhase, caption, settling],
+  )
   // Hover deliberately does not grow the orb: the cluster is the hover
   // response for both shapes, and two answers to one gesture is one too many.
   const nubVisual = useMemo(() => describeNub(event, false, recording), [event, recording])
@@ -215,6 +303,12 @@ export function Bar(): React.JSX.Element | null {
   if (look !== rehearsedLook) {
     setRehearsedLook(look)
     setWarming(true)
+  }
+  // Turning live captions on brings the strip's drawings; rehearsed alike.
+  const [rehearsedCaptions, setRehearsedCaptions] = useState(captionsEnabled)
+  if (captionsEnabled !== rehearsedCaptions) {
+    setRehearsedCaptions(captionsEnabled)
+    if (captionsEnabled) setWarming(true)
   }
   // Main hides the window it lent for the rehearsal as soon as this lands, and
   // a hidden window shows its last drawn frame again when it is next ordered
@@ -555,9 +649,10 @@ export function Bar(): React.JSX.Element | null {
     >
       {warming ? (
         <Warmup
-          key={look}
+          key={`${look}-${captionsEnabled}`}
           style="pill"
           look={look}
+          captions={captionsEnabled}
           corner={corner}
           reducedMotion={reducedMotion}
           onDone={onWarmedUp}
@@ -609,6 +704,7 @@ export function Bar(): React.JSX.Element | null {
           pillRef={pillRef}
           faded={showCluster}
           flourish={flourishEnabled}
+          caption={captionContent}
         />
 
         {clusterPresent ? (
@@ -640,6 +736,7 @@ const RESTING: DictationEvent = { state: 'idle' }
 function Warmup({
   style,
   look = 'island',
+  captions = false,
   corner,
   reducedMotion,
   onDone,
@@ -647,6 +744,8 @@ function Warmup({
   style: BarStyle
   /** The pill look to rehearse; ignored by the corner orb. */
   look?: PillLook
+  /** Rehearse the live-caption strip too: words, shimmer, settle. */
+  captions?: boolean
   corner: BarCorner
   reducedMotion: boolean
   onDone: () => void
@@ -668,7 +767,29 @@ function Warmup({
   }, [steps, onDone])
 
   const event = (index === null ? null : steps[index]?.event) ?? RESTING
-  const visual = useMemo(() => describePill(event, false, look), [event, look])
+  // With captions on, every working step is drawn as the strip, and the ✓ step
+  // as the settle — the drawings a captioned dictation will need.
+  const phase: CaptionPhase | null = !captions
+    ? null
+    : event.state === 'listening'
+      ? 'live'
+      : event.state === 'processing'
+        ? 'working'
+        : event.state === 'inserted'
+          ? 'settle'
+          : null
+  const visual = useMemo(() => describePill(event, false, look, phase), [event, look, phase])
+  const caption = useMemo<CaptionContent | null>(
+    () =>
+      captions
+        ? {
+            phase: phase ?? 'live',
+            text: REHEARSAL_WORDS,
+            inserted: phase === 'settle' ? REHEARSAL_INSERTED : null,
+          }
+        : null,
+    [captions, phase],
+  )
   const nubVisual = useMemo(() => describeNub(event), [event])
   if (index === null) return null
 
@@ -710,11 +831,16 @@ function Warmup({
           faded={false}
           flourish
           rehearsal
+          caption={caption}
         />
       </div>
     </div>
   )
 }
+
+/** Words for the rehearsal's caption: never seen, long enough to overflow the line. */
+const REHEARSAL_WORDS = 'um so this is the caption line rehearsing every drawing it will need'
+const REHEARSAL_INSERTED = 'So, this is the caption line rehearsing every drawing it will need.'
 
 /**
  * The controls that stand in for the pill on hover — the reference product's

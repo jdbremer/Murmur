@@ -405,8 +405,10 @@ async function bootstrap(): Promise<void> {
         sttModelId: current.sttModelId,
         polishModelId: current.polishModelId,
         micDeviceId: current.micDeviceId,
+        streamingRedecode: current.streamingRedecode,
       }
     },
+    offlineStt: () => engines.offlineStt(),
     dictionary: () => dictionary.enabled(),
     // Post-STT replacement rules run before polishing, so the polish prompt
     // sees — and preserves — the corrected spelling (PLAN §6.4).
@@ -751,6 +753,18 @@ async function bootstrap(): Promise<void> {
     watcher.declined(null)
   })
 
+  /** This dictation showed live captions, so its ✓ comes after a settle. */
+  let captioned = false
+  orchestrator.on('partial', (text) => {
+    if (!settings.get().livePartials) return
+    captioned = true
+    ipc.broadcast(windows.uiWebContents(), 'dictation.partial', { text })
+  })
+  orchestrator.on('final', (final) => {
+    if (settings.get().livePartials)
+      ipc.broadcast(windows.uiWebContents(), 'dictation.final', final)
+  })
+
   transcriber.on('changed', (event) => {
     ipc.broadcast(windows.uiWebContents(), 'transcribe.changed', event)
   })
@@ -760,13 +774,16 @@ async function bootstrap(): Promise<void> {
     // sounds the start/stop cue off these transitions (PLAN §2.1), and it is
     // the only renderer guaranteed to still be alive when the Bar is hidden.
     ipc.broadcast(windows.allWebContents(), 'dictation.state', event)
+    const settles = captioned && event.state === 'inserted'
+    // The last event of the dictation, so the next one starts uncaptioned.
+    if (event.state === 'inserted' || event.state === 'error') captioned = false
     // A dictation beginning is the one moment the pill *must* be on the right
     // screen, and the last moment it is safe to move it: from here until the
     // text lands, the user is watching it. Before `applyBarVisibility`, so a
     // pill about to be shown is positioned before it appears rather than
     // appearing and then jumping.
     if (event.state === 'listening') windows.followActiveDisplay()
-    applyBarVisibility(settings.get(), event)
+    applyBarVisibility(settings.get(), event, settles)
   })
 
   // Esc cancels while listening, and only while listening (PLAN §2.1).
@@ -822,7 +839,7 @@ async function bootstrap(): Promise<void> {
 
   /** PLAN §2.1: show while dictating (default) · always · hidden. */
   let barHideTimer: NodeJS.Timeout | null = null
-  function applyBarVisibility(current: Settings, event: DictationEvent): void {
+  function applyBarVisibility(current: Settings, event: DictationEvent, settles = false): void {
     if (barHideTimer) {
       clearTimeout(barHideTimer)
       barHideTimer = null
@@ -855,7 +872,7 @@ async function bootstrap(): Promise<void> {
         // played out. Any newer event cancels this via the clear above.
         const hold =
           event.state === 'inserted'
-            ? MOMENTARY_HOLD_MS.inserted
+            ? MOMENTARY_HOLD_MS.inserted + (settles ? MOMENTARY_HOLD_MS.captionSettle : 0)
             : event.state === 'error'
               ? MOMENTARY_HOLD_MS.error
               : 0
@@ -896,7 +913,12 @@ async function bootstrap(): Promise<void> {
     }
     // A new pill look is a new set of drawings to compile: the Bar rehearses
     // it (Bar.tsx), and a hidden window has to be lent for that, as at launch.
-    if (previous.pillLook !== next.pillLook && next.barVisibility !== 'hidden') {
+    // Live captions are drawings of their own (the strip, its shimmer, the
+    // settle), rehearsed the same way.
+    if (
+      (previous.pillLook !== next.pillLook || previous.livePartials !== next.livePartials) &&
+      next.barVisibility !== 'hidden'
+    ) {
       windows.beginBarWarmup(barWarmedUp)
     }
     if (
