@@ -24,6 +24,7 @@ import { useFocusShortcut } from '../../hooks/useFocusShortcut'
 import { useToast } from '../components/ToastHost'
 import { useNavigate } from '../navigation'
 import { errorMessage } from '../../lib/errors'
+import { RescuedDictations } from './RescuedDictations'
 
 /**
  * History (PLAN §2.2.1), in the reference product's shape: dictations grouped
@@ -405,6 +406,10 @@ export function HistorySection(): React.JSX.Element {
               <Button onClick={() => setSelected(EMPTY_SELECTION)}>Clear</Button>
             </div>
           ) : null}
+
+          {/* Above the feed, not in it: these are not history yet, and they are
+              the one thing on this page that may need doing. */}
+          {search ? null : <RescuedDictations />}
 
           {records === null ? (
             <SkeletonList label="Loading your history…" rows={6} gutter />

@@ -98,6 +98,19 @@ describe('openDatabase', () => {
     db = first.db
   })
 
+  it('leaves a newer database untouched and runs on an in-memory one instead', () => {
+    db.pragma(`user_version = ${LATEST_SCHEMA_VERSION + 5}`)
+    db.close()
+    const result = open()
+    db = result.db
+    // Not quarantined: the history is fine, this build just cannot read it.
+    expect(result.recoveredFrom).toBeNull()
+    expect(result.unavailable).toMatch(/newer version of Murmur/)
+    const onDisk = new SQLite(databasePath(directory))
+    expect(currentVersion(onDisk)).toBe(LATEST_SCHEMA_VERSION + 5)
+    onDisk.close()
+  })
+
   it('refuses a database newer than this build understands', () => {
     db.pragma(`user_version = ${LATEST_SCHEMA_VERSION + 5}`)
     expect(() => migrate(db)).toThrow(/newer than this build supports/)
@@ -126,6 +139,8 @@ describe('openDatabase', () => {
       DROP TABLE meeting_chunks;
       DROP TABLE meeting_index;
       ALTER TABLE dictations DROP COLUMN app_name;
+      DROP TABLE rescued_dictations;
+      DROP TABLE dictation_failures;
     `)
     const ts = Date.parse('2026-08-01T12:00:00')
     db.prepare(
@@ -144,6 +159,8 @@ describe('openDatabase', () => {
       '7:ask',
       '8:ask-coverage',
       '9:ask-truncated',
+      '10:rescued-dictations',
+      '11:dictation-failures',
     ])
 
     // The polished text's 6 words, at 6 words / 6 s = 60 wpm, on one day.

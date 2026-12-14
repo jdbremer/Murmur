@@ -5,7 +5,7 @@ import Database from 'better-sqlite3'
 import type { Database as DatabaseType } from 'better-sqlite3'
 
 import { createLogger, type Logger } from '../logging'
-import { currentVersion, LATEST_SCHEMA_VERSION, migrate } from './migrations'
+import { currentVersion, LATEST_SCHEMA_VERSION, migrate, NewerSchemaError } from './migrations'
 
 /**
  * Opening the history database, safely (PLAN §9, §15.2).
@@ -32,6 +32,14 @@ export interface OpenDatabaseResult {
   /** Set when a migration ran; the backup taken beforehand. */
   backupPath: string | null
   appliedMigrations: string[]
+  /**
+   * Set when the file on disk could not be used *and was left untouched*: a
+   * newer schema, or a transient error (locked, busy, disk full, no access).
+   * The returned database is then in memory for this session only, so the app
+   * runs, nothing on disk is moved aside, and the next launch tries the real
+   * file again. The reason is for the user.
+   */
+  unavailable: string | null
 }
 
 export const DATABASE_FILE_NAME = 'murmur.db'
@@ -55,7 +63,7 @@ export function openDatabase(path: string, options: OpenDatabaseOptions = {}): O
   //
   //  1. it is not a SQLite database at all — `PRAGMA journal_mode` throws
   //     "file is not a database" before anything else can run; or
-  //  2. it is a database, but a damaged one — only `integrity_check` sees that.
+  //  2. it is a database, but a damaged one — only `quick_check` sees that.
   //
   // The first is the case a naive "open then check integrity" misses, because
   // the open itself is what fails.
@@ -65,16 +73,35 @@ export function openDatabase(path: string, options: OpenDatabaseOptions = {}): O
     opened = openWithPragmas(path)
     db = opened
     const problem = checkIntegrity(db)
-    if (problem) throw new Error(`integrity check failed: ${problem}`)
+    if (problem) throw new CorruptDatabaseError(`integrity check failed: ${problem}`)
   } catch (error) {
+    closeQuietly(opened)
+    // Only a database that is actually damaged is moved aside. A busy or
+    // locked file, a full disk or a permissions problem used to take the same
+    // path — and a user's whole history vanished behind a quarantine name over
+    // something that would have cleared by the next launch.
+    if (!isCorruption(error)) return inMemory(path, describeUnavailable(error), log)
     log.error(`history database at ${path} is unusable; re-initialising:`, error)
     // Close before moving the file. Windows refuses to rename or unlink a file
     // that still has an open handle, so quarantine threw EBUSY and the app
     // crash-looped on exactly the corruption this path exists to survive.
     // POSIX lets you unlink an open file, which is why it went unnoticed.
-    closeQuietly(opened)
     recoveredFrom = quarantineDatabase(path, now())
     db = openWithPragmas(path)
+  }
+
+  // Newer than this build: leave it exactly as it is. Checked before the
+  // backup and the migration, which would otherwise have treated it as a
+  // failed migration and quarantined it.
+  if (currentVersion(db) > LATEST_SCHEMA_VERSION) {
+    const version = currentVersion(db)
+    closeQuietly(db)
+    return inMemory(
+      path,
+      `Your history was saved by a newer version of Murmur (schema ${version}). ` +
+        'Update Murmur to see it — nothing has been changed.',
+      log,
+    )
   }
 
   // Pre-migration backup, but only when there is something to migrate *and*
@@ -82,17 +109,29 @@ export function openDatabase(path: string, options: OpenDatabaseOptions = {}): O
   const from = currentVersion(db)
   let backupPath: string | null = null
   if (from > 0 && from < LATEST_SCHEMA_VERSION) {
-    backupPath = `${path}.v${from}.${new Date(now()).toISOString().replace(/[:.]/g, '-')}.bak`
+    const candidate = `${path}.v${from}.${new Date(now()).toISOString().replace(/[:.]/g, '-')}.bak`
     // `VACUUM INTO` produces a consistent copy even with the WAL non-empty,
     // which a plain file copy would not.
-    db.exec(`VACUUM INTO '${backupPath.replaceAll("'", "''")}'`)
-    log.info(`backed up schema v${from} to ${backupPath}`)
+    try {
+      db.exec(`VACUUM INTO '${candidate.replaceAll("'", "''")}'`)
+      backupPath = candidate
+      log.info(`backed up schema v${from} to ${candidate}`)
+    } catch (error) {
+      // A full disk used to make this throw on every launch. Each migration
+      // runs in its own transaction, so going ahead without the copy cannot
+      // half-apply one; it only loses the belt to the braces.
+      log.warn('could not back up before migrating; continuing without a backup:', error)
+    }
   }
 
   let appliedMigrations: string[]
   try {
     appliedMigrations = migrate(db).applied
   } catch (error) {
+    if (error instanceof NewerSchemaError) {
+      closeQuietly(db)
+      return inMemory(path, error.message, log)
+    }
     // A migration that throws leaves a database this build cannot use. Treat it
     // exactly like corruption: move aside, start clean, keep the old file.
     log.error('migration failed:', error)
@@ -105,7 +144,40 @@ export function openDatabase(path: string, options: OpenDatabaseOptions = {}): O
 
   if (appliedMigrations.length > 0) log.info(`applied migrations: ${appliedMigrations.join(', ')}`)
 
-  return { db, path, recoveredFrom, backupPath, appliedMigrations }
+  return { db, path, recoveredFrom, backupPath, appliedMigrations, unavailable: null }
+}
+
+class CorruptDatabaseError extends Error {
+  override readonly name = 'CorruptDatabaseError'
+}
+
+/** SQLite's own word that the file is damaged, or not a database at all. */
+function isCorruption(error: unknown): boolean {
+  if (error instanceof CorruptDatabaseError) return true
+  const code = (error as { code?: unknown } | null)?.code
+  return code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB'
+}
+
+function describeUnavailable(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code
+  const detail = typeof code === 'string' ? code : error instanceof Error ? error.message : ''
+  return (
+    `Murmur could not open your history${detail ? ` (${detail})` : ''}. ` +
+    'It has not been changed; dictations this session will not be saved to it. Restart Murmur to try again.'
+  )
+}
+
+/**
+ * A working, empty, in-memory database for this session, standing in for a
+ * file that must not be touched. The app keeps working; History is empty
+ * until the next launch can open the real one.
+ */
+function inMemory(path: string, reason: string, log: Logger): OpenDatabaseResult {
+  log.error(`history database left untouched: ${reason}`)
+  const db = new Database(':memory:')
+  db.pragma('foreign_keys = ON')
+  const appliedMigrations = migrate(db).applied
+  return { db, path, recoveredFrom: null, backupPath: null, appliedMigrations, unavailable: reason }
 }
 
 function openWithPragmas(path: string): DatabaseType {
@@ -113,14 +185,15 @@ function openWithPragmas(path: string): DatabaseType {
   try {
     // WAL: concurrent reads during a write, and no reader/writer stalls in the
     // dictation loop (PLAN §15.2).
+    // First, so the pragmas below wait out another connection's lock rather
+    // than failing on it — a SQLITE_BUSY here used to look like corruption.
+    db.pragma('busy_timeout = 5000')
     db.pragma('journal_mode = WAL')
     // NORMAL is the documented companion to WAL: durable across app crashes,
     // and only at risk from an OS-level power loss, which history rows survive
     // losing far better than the app survives an fsync per insert.
     db.pragma('synchronous = NORMAL')
     db.pragma('foreign_keys = ON')
-    // Fail fast rather than hang if another instance somehow holds the lock.
-    db.pragma('busy_timeout = 5000')
     return db
   } catch (error) {
     // "file is not a database" surfaces here, at the first pragma, not from the
@@ -142,10 +215,19 @@ function closeQuietly(db: DatabaseType | null): void {
 }
 
 /** `null` when healthy, otherwise the first problem SQLite reported. */
-export function checkIntegrity(db: DatabaseType): string | null {
+/**
+ * `quick` (the default, and what boot runs) is `PRAGMA quick_check`: it
+ * verifies every page and the b-tree structure but skips cross-checking
+ * indexes against their tables — O(N) rather than O(N log N), and the part
+ * that matters for "can this file be opened and read". A full
+ * `integrity_check` on every launch, synchronously before any window,
+ * grew with the history and delayed every start (audit #39).
+ */
+export function checkIntegrity(db: DatabaseType, mode: 'quick' | 'full' = 'quick'): string | null {
+  const pragma = mode === 'quick' ? 'quick_check' : 'integrity_check'
   try {
-    const rows = db.pragma('integrity_check') as { integrity_check?: string }[]
-    const first = rows[0]?.integrity_check
+    const rows = db.pragma(pragma) as Record<string, string | undefined>[]
+    const first = rows[0]?.[pragma]
     return first === 'ok' ? null : (first ?? 'unknown integrity failure')
   } catch (error) {
     return error instanceof Error ? error.message : String(error)

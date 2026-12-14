@@ -51,33 +51,40 @@ function safeTag(value: string | undefined, fallback: string): string {
  * Official release pins (PLAN §16). Overridable via env for experiments.
  * llama tag is a build number; whisper is a semver tag.
  *
- * `sha256` is the archive digest this build trusts. PLAN §290 requires every
- * download to be checksum-verified, and the model downloader already is — this
- * path is the exception because ggml-org publishes no digest alongside its
- * release assets, so there is nothing to pin *to* without a maintainer
- * recording one by hand. The mechanism is here and enforced when a digest is
- * present; when it is absent the computed digest is logged and returned, so
- * pinning a release is a one-line change rather than a rewrite.
+ * `sha256` is the archive digest this build trusts (PLAN §290: every download
+ * is checksum-verified). Pinned for the default tags from the digests GitHub
+ * publishes for each release asset (`gh api repos/ggml-org/<repo>/releases/
+ * tags/<tag>` → `assets[].digest`); the release workflow's fetch scripts pin
+ * the same values. A tag overridden through the environment has no pin and
+ * falls back to logging the computed digest — that path is for experiments.
  *
- * Until a digest is pinned, the trust chain is: TLS to a host on the sidecar
+ * Beyond the digest, the trust chain is: TLS to a host on the sidecar
  * allowlist, a fixed repo path no env override can escape, and the structural
  * checks in `installSidecarBinary` (PE magic, DLL name allowlist).
  */
+const WHISPER_TAG = 'v1.9.2'
+const WHISPER_SHA256 = '49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a'
+const LLAMA_TAG = 'b10276'
+const LLAMA_SHA256 = 'b1db7fc5b3d2728dcead5b792b0565da045dec688df81c9272ce5aef5f55a3e8'
+
+const whisperTag = safeTag(process.env['WHISPER_TAG'], WHISPER_TAG)
+const llamaTag = safeTag(process.env['LLAMA_TAG'], LLAMA_TAG)
+
 const PINS = {
   'whisper-server': {
-    tag: safeTag(process.env['WHISPER_TAG'], 'v1.9.2'),
+    tag: whisperTag,
     // ggml-org/whisper.cpp releases
     url: (tag: string) =>
       `https://github.com/ggml-org/whisper.cpp/releases/download/${tag}/whisper-bin-x64.zip`,
     exeNames: ['whisper-server.exe', 'whisper-server'],
-    sha256: null as string | null,
+    sha256: (whisperTag === WHISPER_TAG ? WHISPER_SHA256 : null) as string | null,
   },
   'llama-server': {
-    tag: safeTag(process.env['LLAMA_TAG'], 'b10276'),
+    tag: llamaTag,
     url: (tag: string) =>
       `https://github.com/ggml-org/llama.cpp/releases/download/${tag}/llama-${tag}-bin-win-cpu-x64.zip`,
     exeNames: ['llama-server.exe', 'server.exe', 'llama-server'],
-    sha256: null as string | null,
+    sha256: (llamaTag === LLAMA_TAG ? LLAMA_SHA256 : null) as string | null,
   },
 } as const
 

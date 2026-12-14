@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs'
 import type { Database } from 'better-sqlite3'
 import { type AskPassage, type AskSource, type CorpusDigest, type TimeWindow } from '@murmur/shared'
 
-import { createLogger, type Logger } from '../logging'
+import { createLogger, redact, type Logger } from '../logging'
 
 /**
  * Retrieval for Ask (PLAN §2.2.9) — finding the handful of passages worth
@@ -469,7 +469,7 @@ export class RetrievalRepository {
       if (wanted.has('note')) lists.push(this.#searchNotes(match, window))
       if (wanted.has('meeting')) lists.push(this.#searchMeetings(match, window))
     } catch (error) {
-      this.#log.warn(`search failed for ${JSON.stringify(query)}: ${String(error)}`)
+      this.#log.warn(`search failed for ${redact(query)}: ${String(error)}`)
       return []
     }
 

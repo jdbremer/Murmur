@@ -8,6 +8,7 @@ import { useInsights } from '../../hooks/useInsights'
 import { AppBars } from './insights/AppBars'
 import { WpmGauge } from './insights/Gauge'
 import { StreakHeatmap } from './insights/HeatmapView'
+import { ReliabilityCard } from './insights/ReliabilityCard'
 import { dailyWords } from './insights/series'
 
 /**
@@ -134,6 +135,8 @@ export function InsightsSection(): React.JSX.Element {
         </div>
         <AppBars apps={apps} otherWords={insights.otherAppWords} collecting={insights.collecting} />
       </Card>
+
+      <ReliabilityCard />
     </Section>
   )
 }

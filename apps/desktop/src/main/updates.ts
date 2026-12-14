@@ -132,7 +132,14 @@ export function isSelfUpdateSupported(): { ok: boolean; reason?: string } {
 
 export function initUpdates(listener: Listener): void {
   notify = listener
-  state = { ...state, currentVersion: app.getVersion() }
+  // A fresh start: nothing has been checked or downloaded in this process.
+  state = {
+    status: 'idle',
+    currentVersion: app.getVersion(),
+    latestVersion: null,
+    percent: null,
+    url: RELEASES_PAGE,
+  }
 
   // Left off at the library level even when the *setting* is on, so the
   // decision stays here where the setting can be read. electron-updater's own
@@ -259,6 +266,12 @@ export async function checkForUpdate(): Promise<UpdateState> {
     setState({ status: 'unsupported', message: supported.reason ?? '' })
     return state
   }
+
+  // A downloaded update is waiting for its restart, or one is downloading.
+  // Checking again set the state to `checking` and then `available`/`none`,
+  // so the six-hourly tick quietly took away the Restart button (audit #44)
+  // and the user had to download the same release again.
+  if (state.status === 'downloaded' || state.status === 'downloading') return state
 
   setState({ status: 'checking', percent: null })
   try {

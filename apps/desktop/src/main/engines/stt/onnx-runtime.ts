@@ -95,6 +95,19 @@ export class OnnxRuntimeEngine implements SttEngine {
       return
     }
 
+    // Same model, already resident: nothing to do. Without this, every apply
+    // reloaded it — and apply runs on any polish setting change and whenever
+    // any model download finishes — so a dictation in flight had its sessions
+    // released under it and was lost. whisper-cpp has always had this check.
+    if (
+      this.#child &&
+      this.#model?.modelId === model.modelId &&
+      this.#model.directory === model.directory &&
+      this.#status.get().state === 'ready'
+    ) {
+      return
+    }
+
     this.#model = model
     this.#status.set({
       state: 'loading',
@@ -135,6 +148,10 @@ export class OnnxRuntimeEngine implements SttEngine {
       modelId: model.modelId,
       detail: `${model.modelId} resident`,
     })
+    // "Crashed N times in a row" means in a row: a load that succeeds ends the
+    // run. Never reset, four crashes across the app's whole lifetime made the
+    // next one a permanent crash-loop.
+    this.#restarts = 0
   }
 
   async transcribe(pcm: Float32Array, options: UtteranceOptions): Promise<Transcript> {
@@ -169,6 +186,17 @@ export class OnnxRuntimeEngine implements SttEngine {
       avgLogProb: response.avgLogProb,
       durationMs: response.durationMs,
     }
+  }
+
+  /**
+   * The host decodes one request at a time and cannot be interrupted, so a
+   * timed-out decode keeps it busy and every later dictation queues behind
+   * it. Restart it; the exit handler reloads the model.
+   */
+  async checkHealth(reason: 'timeout' | 'resume'): Promise<void> {
+    if (reason !== 'timeout' || !this.#child || this.#status.get().state !== 'ready') return
+    this.#log.warn('a transcription timed out; restarting the STT process')
+    this.#killChild('timed out')
   }
 
   async unload(): Promise<void> {
@@ -224,8 +252,14 @@ export class OnnxRuntimeEngine implements SttEngine {
       child.on('message', onMessage)
     })
 
-    child.on('message', (message: OnnxResponse) => this.#onMessage(message))
-    child.on('exit', (code) => this.#onExit(code))
+    child.on('message', (message: OnnxResponse) => {
+      if (this.#child === child) this.#onMessage(message)
+    })
+    // A child replaced since (killed as hung, then forked again) must not
+    // null out its successor or reject the successor's requests.
+    child.on('exit', (code) => {
+      if (this.#child === child || this.#child === null) this.#onExit(code)
+    })
 
     await ready
   }

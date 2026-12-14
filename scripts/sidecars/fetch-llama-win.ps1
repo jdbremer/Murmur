@@ -39,6 +39,23 @@ if (-not (Test-Path $ZipPath)) {
   Write-Log "using cached $ZipPath"
 }
 
+# Integrity (audit #41). The digest GitHub publishes for the release asset,
+# pinned per tag: `gh api repos/ggml-org/llama.cpp/releases/tags/<tag>` →
+# assets[].digest. A tag with no pin needs LLAMA_SHA256 set explicitly, so a
+# release can never ship an archive nobody checked. Matches PINS in
+# apps/desktop/src/main/engines/install-sidecar.ts.
+$KnownDigests = @{ 'b10276' = 'b1db7fc5b3d2728dcead5b792b0565da045dec688df81c9272ce5aef5f55a3e8' }
+$Expected = if ($env:LLAMA_SHA256) { $env:LLAMA_SHA256 } else { $KnownDigests[$LlamaTag] }
+if (-not $Expected) {
+  throw "no SHA-256 pinned for llama.cpp $LlamaTag - set LLAMA_SHA256 to the asset digest"
+}
+$Actual = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+if ($Actual -ne $Expected.ToLowerInvariant()) {
+  Remove-Item -Force $ZipPath
+  throw "checksum mismatch for $ZipName : expected $Expected, got $Actual"
+}
+Write-Log "sha256 ok: $Actual"
+
 if (Test-Path $ExtractDir) {
   Remove-Item -Recurse -Force $ExtractDir
 }

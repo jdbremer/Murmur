@@ -151,6 +151,17 @@ describe('the update state machine', () => {
     expect(seen).not.toContain('current')
   })
 
+  it('keeps a downloaded update ready across a scheduled check (audit #44)', async () => {
+    await checkForUpdate()
+    emit('update-available', { version: '0.2.0' })
+    emit('update-downloaded', { version: '0.2.0' })
+    autoUpdater.checkForUpdates.mockClear()
+
+    const after = await checkForUpdate()
+    expect(after.status).toBe('downloaded')
+    expect(autoUpdater.checkForUpdates).not.toHaveBeenCalled()
+  })
+
   it('surfaces an updater error event', async () => {
     await checkForUpdate()
     emit('error', new Error('code signature did not match'))

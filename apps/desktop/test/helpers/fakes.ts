@@ -138,6 +138,12 @@ export interface OrchestratorHarness {
   snippets: Snippet[]
   /** Set to make `persist` throw, so the "history write must not break" path runs. */
   persistThrows: { current: boolean }
+  /** Failed dictations handed to `rescue`. */
+  rescued: Parameters<NonNullable<OrchestratorDeps['rescue']>>[0][]
+  /** Text left on the clipboard after an insert could not land. */
+  keptOnClipboard: string[]
+  /** Presses that arrived while the previous dictation was still processing. */
+  busyPresses: { count: number }
 }
 
 export function createHarness(overrides: Partial<OrchestratorSettings> = {}): OrchestratorHarness {
@@ -162,6 +168,9 @@ export function createHarness(overrides: Partial<OrchestratorSettings> = {}): Or
   const insertedText: string[] = []
   const events: { state: string; code?: string }[] = []
   const persistThrows = { current: false }
+  const rescued: OrchestratorHarness['rescued'] = []
+  const keptOnClipboard: string[] = []
+  const busyPresses = { count: 0 }
 
   machine.on('event', (event) => {
     events.push(
@@ -183,6 +192,10 @@ export function createHarness(overrides: Partial<OrchestratorSettings> = {}): Or
         insertedText.push(text)
         return insertResult.current
       }),
+      keepOnClipboard: (text: string) => {
+        keptOnClipboard.push(text)
+        return true
+      },
     },
     audio,
     settings: () => settings,
@@ -202,6 +215,12 @@ export function createHarness(overrides: Partial<OrchestratorSettings> = {}): Or
       persisted.push(record)
       persistedFixes.push(fixes)
     },
+    rescue: (item) => {
+      rescued.push(item)
+    },
+    onBusyPress: () => {
+      busyPresses.count += 1
+    },
     log: createNullLogger(),
   }
 
@@ -220,5 +239,8 @@ export function createHarness(overrides: Partial<OrchestratorSettings> = {}): Or
     insertedText,
     snippets,
     persistThrows,
+    rescued,
+    keptOnClipboard,
+    busyPresses,
   }
 }

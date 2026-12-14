@@ -243,6 +243,68 @@ export interface TrimResult {
   speechMs: number
   /** True when the gate never opened: caller should report "no speech". */
   silent: boolean
+  /** Found only by the soft pass (see {@link softSpeechRegion}). */
+  soft?: boolean
+}
+
+/** Soft-pass thresholds. Exported for tests. */
+export const SOFT_SPEECH = {
+  /** How far above the quietest tenth of the buffer a frame must be. */
+  aboveFloorDb: 6,
+  /** Wider than the voiced band: whispers and fricatives run high. */
+  zcrMax: 0.6,
+  /** Total soft frames required, so a door slam or a cough does not count. */
+  minMs: 300,
+} as const
+
+/**
+ * The second opinion, for audio the strict gate called silent.
+ *
+ * The strict gate wants voiced speech: energy *and* a zero-crossing rate in
+ * the voiced band. Whispered and unvoiced speech fails the second test, and
+ * in the field a 33-second dictation came back as seven words because the
+ * gate called the last 28 seconds silent and nothing decoded them. Saying
+ * "nothing there" is the one mistake the gate cannot take back; transcribing
+ * room tone costs a decode the hallucination guards then clean up.
+ *
+ * So: frames that stand {@link SOFT_SPEECH.aboveFloorDb} above the buffer's
+ * own floor, with a crossing rate short of white noise, adding up to at least
+ * {@link SOFT_SPEECH.minMs}. A steady fan sets the floor rather than rising
+ * above it, and a bang is too short.
+ */
+export function softSpeechRegion(
+  pcm: Float32Array,
+  sampleRate: number,
+  options: VadOptions = {},
+): { start: number; end: number; speechMs: number } | null {
+  const config = resolve(options)
+  const { frameSamples } = config
+  const frameCount = Math.floor(pcm.length / frameSamples)
+  if (frameCount === 0) return null
+  const floor = seedNoiseFloor(pcm, frameSamples, frameCount, config.silenceFloorRms)
+
+  let first: number | null = null
+  let last: number | null = null
+  let count = 0
+  for (let index = 0; index < frameCount; index += 1) {
+    const start = index * frameSamples
+    const rms = frameRms(pcm, start, start + frameSamples)
+    if (rms < config.silenceFloorRms) continue
+    if (amplitudeToDb(rms) - amplitudeToDb(floor) < SOFT_SPEECH.aboveFloorDb) continue
+    if (frameZcr(pcm, start, start + frameSamples) > SOFT_SPEECH.zcrMax) continue
+    first ??= index
+    last = index
+    count += 1
+  }
+  const speechMs = (count * frameSamples * 1000) / sampleRate
+  if (first === null || last === null || speechMs < SOFT_SPEECH.minMs) return null
+  const paddedStart = Math.max(0, first - config.padFrames)
+  const paddedEnd = Math.min(frameCount, last + 1 + config.padFrames)
+  return {
+    start: paddedStart * frameSamples,
+    end: Math.min(pcm.length, paddedEnd * frameSamples),
+    speechMs,
+  }
 }
 
 /**
@@ -260,6 +322,15 @@ export function trimSilence(
 ): TrimResult {
   const analysis = analyse(pcm, options)
   if (analysis.speechStart === null || analysis.speechEnd === null) {
+    const soft = softSpeechRegion(pcm, sampleRate, options)
+    if (soft) {
+      return {
+        pcm: pcm.slice(soft.start, soft.end),
+        speechMs: soft.speechMs,
+        silent: false,
+        soft: true,
+      }
+    }
     return { pcm, speechMs: 0, silent: true }
   }
 

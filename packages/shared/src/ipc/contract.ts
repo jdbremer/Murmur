@@ -8,6 +8,8 @@ import {
   DictationEventSchema,
   DictationRecordSchema,
   HistoryStatsSchema,
+  RescueRecoveredSchema,
+  RescuedDictationSchema,
 } from '../domain/dictation'
 import {
   DictionaryEntryDraftSchema,
@@ -40,6 +42,7 @@ import {
 } from '../domain/meeting'
 import { HardwareReportSchema } from '../domain/hardware'
 import { InsightsSchema } from '../domain/insights'
+import { DiagnosticExportResultSchema, ReliabilitySchema } from '../domain/reliability'
 import { PermissionKindSchema, PermissionsStatusSchema } from '../domain/permissions'
 import { SettingsPatchSchema, SettingsSchema } from '../domain/settings'
 import { UpdateStateSchema } from '../domain/updates'
@@ -370,6 +373,19 @@ export const invokeContract = {
   'history.clear': { request: z.void(), response: z.void() },
   'history.stats': { request: z.void(), response: HistoryStatsSchema },
 
+  // --- rescued dictations (reliability audit, Phase 1) --------------------
+  /** Dictations that failed after the user spoke, newest first. */
+  'rescue.list': { request: z.void(), response: z.array(RescuedDictationSchema) },
+  /**
+   * Transcribe the kept audio again (or take the kept text), polish it, save
+   * it to history, copy it, and drop the rescue. Nothing is pasted: the place
+   * the user spoke into is long gone.
+   */
+  'rescue.retry': { request: IdRequestSchema, response: RescueRecoveredSchema },
+  /** Copy the text recognised before the failure. False when there is none. */
+  'rescue.copy': { request: IdRequestSchema, response: z.boolean() },
+  'rescue.discard': { request: IdRequestSchema, response: z.void() },
+
   // --- export / backup (PLAN §10.5) --------------------------------------
   /**
    * Write the history to a file the user picks.
@@ -415,6 +431,19 @@ export const invokeContract = {
    * to throw away what they said to get it.
    */
   'insights.reset': { request: z.void(), response: InsightsSchema },
+  /** Failures by stage over the last 30 days, with no words in them (audit Phase 4). */
+  'insights.reliability': { request: z.void(), response: ReliabilitySchema },
+
+  // --- diagnostics ---------------------------------------------------------
+  /**
+   * Write a diagnostic report the user can attach to a bug report: versions,
+   * engine states, the failure log and the recent log file. Transcripts never
+   * appear in it — the log is redacted at the source, and no history,
+   * dictionary or snippet content is read.
+   */
+  'diagnostics.export': { request: z.void(), response: DiagnosticExportResultSchema },
+  /** Reveal the log folder in Finder / Explorer. */
+  'diagnostics.openLogs': { request: z.void(), response: z.void() },
 
   // --- dictionary (PLAN §2.2.2) ------------------------------------------
   'dictionary.list': { request: z.void(), response: z.array(DictionaryEntrySchema) },
@@ -815,6 +844,14 @@ export const eventContract = {
    * the renderer an immediate round trip back for them.
    */
   'history.changed': HistoryStatsSchema,
+  /** The rescued-dictation list, pushed whole whenever it changes. */
+  'rescue.changed': z.array(RescuedDictationSchema),
+  /**
+   * The hotkey was pressed while the last dictation was still being
+   * transcribed or pasted. The press is ignored; this tells the Bar to say so
+   * rather than leave the user speaking into nothing.
+   */
+  'dictation.busy': z.object({}),
   /**
    * Main → hidden capture renderer. The orchestrator owns when the mic opens;
    * the renderer only obeys (PLAN §5: warm the stream, capture on hotkey-down).

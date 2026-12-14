@@ -37,6 +37,23 @@ if (-not (Test-Path $ZipPath)) {
   Write-Log "using cached $ZipPath"
 }
 
+# Integrity (audit #41). The digest GitHub publishes for the release asset,
+# pinned per tag: `gh api repos/ggml-org/whisper.cpp/releases/tags/<tag>` →
+# assets[].digest. A tag with no pin needs WHISPER_SHA256 set explicitly, so a
+# release can never ship an archive nobody checked. Matches PINS in
+# apps/desktop/src/main/engines/install-sidecar.ts.
+$KnownDigests = @{ 'v1.9.2' = '49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a' }
+$Expected = if ($env:WHISPER_SHA256) { $env:WHISPER_SHA256 } else { $KnownDigests[$WhisperTag] }
+if (-not $Expected) {
+  throw "no SHA-256 pinned for whisper.cpp $WhisperTag - set WHISPER_SHA256 to the asset digest"
+}
+$Actual = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+if ($Actual -ne $Expected.ToLowerInvariant()) {
+  Remove-Item -Force $ZipPath
+  throw "checksum mismatch for $ZipName : expected $Expected, got $Actual"
+}
+Write-Log "sha256 ok: $Actual"
+
 if (Test-Path $ExtractDir) {
   Remove-Item -Recurse -Force $ExtractDir
 }

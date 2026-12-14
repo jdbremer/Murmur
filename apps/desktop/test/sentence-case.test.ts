@@ -62,11 +62,39 @@ describe('applySentenceCase', () => {
     expect(applySentenceCase("I'm on it.", 'she said ')).toBe("I'm on it.")
   })
 
-  it('leaves a proper noun alone in the sense that matters', () => {
-    // "Jordan" would be lowercased — the function cannot know it is a name, and
-    // that is an accepted limit. What it must not do is mangle a word whose
-    // *later* letters are capitalised, which is the acronym guard above.
+  it('never touches a word with capitals inside it', () => {
     expect(applySentenceCase('McDonald called.', 'he said ')).toBe('McDonald called.')
+  })
+
+  it('keeps the capital on a name (audit #34)', () => {
+    // Only words known to be ordinary are lowercased; a name is not one.
+    expect(applySentenceCase('Sarah signed off on it.', 'we met with ')).toBe(
+      'Sarah signed off on it.',
+    )
+    expect(applySentenceCase('Postgres is fine.', 'honestly ')).toBe('Postgres is fine.')
+  })
+
+  it('lowercases a word the text itself uses in lower case', () => {
+    expect(applySentenceCase('Deploys go out after deploys pass.', 'so ')).toBe(
+      'deploys go out after deploys pass.',
+    )
+  })
+
+  it('handles contractions and trailing punctuation', () => {
+    expect(applySentenceCase('It’s done, finally.', 'I think ')).toBe('it’s done, finally.')
+    expect(applySentenceCase('However, we shipped.', 'it was late ')).toBe('however, we shipped.')
+  })
+
+  it('keeps text that carries its own capitals', () => {
+    // A snippet expansion or dictionary spelling arrives as written.
+    expect(
+      applySentenceCase('Then call me at the office.', 'if it breaks ', {
+        keep: ['Then call me at the office.'],
+      }),
+    ).toBe('Then call me at the office.')
+    expect(applySentenceCase('And then we shipped it.', 'I rewrote it ', { keep: ['and'] })).toBe(
+      'and then we shipped it.',
+    )
   })
 
   it('is a no-op on text that does not start with a capital', () => {

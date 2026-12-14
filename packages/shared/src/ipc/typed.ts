@@ -62,6 +62,14 @@ export interface IpcOptions {
    * `NODE_ENV === 'production'`.
    */
   validate?: boolean
+  /**
+   * Called with a fire-and-forget message that failed validation, which is
+   * then dropped. Messages have no caller to reject back to: throwing inside
+   * the listener made each bad frame an uncaught exception in main — ten a
+   * second from a broken capture path, each one an error dialog. Defaults to
+   * a warning on the console, at most once per channel every ten seconds.
+   */
+  onInvalidMessage?: (error: IpcValidationError) => void
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +164,15 @@ export interface MainIpc {
 
 export function createMainIpc(ipcMain: IpcMainLike, options: IpcOptions = {}): MainIpc {
   const validateOutbound = options.validate ?? !isProduction()
+  const lastWarned = new Map<string, number>()
+  const reportInvalid =
+    options.onInvalidMessage ??
+    ((error: IpcValidationError): void => {
+      const now = Date.now()
+      if (now - (lastWarned.get(error.channel) ?? -Infinity) < 10_000) return
+      lastWarned.set(error.channel, now)
+      console.warn(`[ipc] dropped an invalid message: ${error.message}`)
+    })
 
   return {
     handle(channel, handler) {
@@ -176,7 +193,14 @@ export function createMainIpc(ipcMain: IpcMainLike, options: IpcOptions = {}): M
     receive(channel, handler) {
       const schema = requireDefinition(messageContract, channel, 'message')
       ipcMain.on(channel, (event, ...args) => {
-        const payload = parseOrThrow(schema, args[0], channel, 'message')
+        let payload: unknown
+        try {
+          payload = parseOrThrow(schema, args[0], channel, 'message')
+        } catch (error) {
+          if (!(error instanceof IpcValidationError)) throw error
+          reportInvalid(error)
+          return
+        }
         handler(payload as never, event)
       })
     },

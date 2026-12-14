@@ -19,7 +19,8 @@ import { describeMicError } from './mic-errors'
  *  - `start`   — open if needed and stream frames. Main accumulates them.
  *  - `stop`    — stop emitting; the stream, the context and the worklet all
  *                stay alive so the next `start` costs nothing.
- *  - `release` — tear the graph down and drop the mic.
+ *  - `release` — drop the mic. The graph stays, suspended, so the next
+ *                `start` only has to open a track (see `#open`).
  *
  * `warm` therefore *does* stream: the pre-roll ring can only be full at
  * hotkey-down if frames were already arriving before it. A `warm` that dropped
@@ -49,11 +50,11 @@ export interface CaptureCallbacks {
 export class MicrophoneCapture {
   readonly #callbacks: CaptureCallbacks
 
-  #context: AudioContext | null = null
+  /** Context, worklet and sink: built once, kept across dictations. */
+  #graph: Graph | null = null
+  /** The mic itself: opened per dictation, stopped at `release`. */
   #stream: MediaStream | null = null
   #source: MediaStreamAudioSourceNode | null = null
-  #worklet: AudioWorkletNode | null = null
-  #sink: GainNode | null = null
 
   /** Device the *open* graph is using, so a change can be detected. */
   #openDeviceId: string | null = null
@@ -113,8 +114,8 @@ export class MicrophoneCapture {
     switch (command.action) {
       case 'flush':
         if (command.requestId === undefined) return
-        if (this.#worklet)
-          this.#worklet.port.postMessage({ type: 'flush', requestId: command.requestId })
+        if (this.#graph && this.#stream)
+          this.#graph.worklet.port.postMessage({ type: 'flush', requestId: command.requestId })
         else this.#callbacks.onFlushed?.(command.requestId)
         return
       case 'warm':
@@ -126,105 +127,54 @@ export class MicrophoneCapture {
         this.#setStreaming(false)
         return
       case 'release':
-        this.#teardown()
+        this.#detachStream()
         this.#callbacks.onStatus({ status: 'idle' })
         return
     }
   }
 
+  /**
+   * Make sure a stream from `deviceId` is feeding the worklet.
+   *
+   * The graph (context, worklet, sink) and the stream (the mic track and its
+   * source node) have different lifetimes. The graph is built once and kept:
+   * `addModule` and a new AudioContext were most of the 426 ms p50 between
+   * key-down and the first frame. The stream is opened per dictation and
+   * stopped at `release`, because holding the mic open between dictations
+   * keeps the orange dot lit and AirPods in their call profile.
+   */
   async #open(deviceId: string | null): Promise<void> {
-    // A different device than the one already running means a real reopen —
+    // A different device than the one already running means a new stream —
     // there is no way to retarget a live MediaStream.
-    if (this.#context && this.#openDeviceId !== deviceId) this.#teardown()
-    if (this.#context) {
-      // Chromium suspends the context when every window is hidden; the capture
-      // window always is, so this is the normal path rather than an edge case.
-      if (this.#context.state === 'suspended') await this.#context.resume()
-      return
-    }
+    if (this.#stream && this.#openDeviceId !== deviceId) this.#detachStream()
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-          channelCount: 1,
-          // Murmur wants the processed signal: these are the same filters a
-          // video call uses, and speech models are trained on that kind of
-          // audio far more than on a raw capsule feed.
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      })
+      const graph = await this.#ensureGraph()
+      if (!graph || this.#disposed) return
+      // Chromium suspends the context when every window is hidden, and
+      // `release` suspends it on purpose; the capture window is always hidden.
+      if (graph.context.state === 'suspended') await graph.context.resume()
+      if (this.#stream) return
+
+      const { stream, fellBack } = await openMicrophone(deviceId)
 
       // A second command may have torn us down while getUserMedia was in
       // flight. Dropping the stream here is what stops an orphaned mic (and a
       // lit recording indicator) outliving a `release`.
-      if (this.#disposed) {
+      if (this.#disposed || this.#graph !== graph) {
         stopTracks(stream)
         return
       }
 
-      const context = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE })
-      await context.audioWorklet.addModule(processorUrl)
-
-      if (this.#disposed) {
-        stopTracks(stream)
-        void context.close()
-        return
-      }
-
-      const source = context.createMediaStreamSource(stream)
-      const worklet = new AudioWorkletNode(context, 'capture-processor', {
-        numberOfInputs: 1,
-        numberOfOutputs: 1,
-        outputChannelCount: [1],
-        channelCount: 1,
-        channelCountMode: 'explicit',
-        processorOptions: {
-          targetSampleRate: TARGET_SAMPLE_RATE,
-          frameSamples: FRAME_SAMPLES,
-        },
-      })
-
-      worklet.port.onmessage = (event: MessageEvent) => {
-        const message = event.data as {
-          type?: string
-          pcm?: ArrayBuffer
-          rms?: number
-          peak?: number
-          requestId?: number
-        } | null
-        if (message?.type === 'flushed' && message.requestId !== undefined) {
-          this.#callbacks.onFlushed?.(message.requestId)
-          return
-        }
-        if (message?.type === 'meter') {
-          this.#callbacks.onMeter(
-            normaliseLevel(message.rms ?? 0),
-            normaliseLevel(message.peak ?? 0),
-          )
-          return
-        }
-        if (message?.type !== 'frame' || !message.pcm) return
-        this.#callbacks.onFrame(message.pcm, message.pcm.byteLength / 4)
-      }
-
-      // A worklet is only pulled if it reaches the destination, so the graph
-      // ends in a muted gain node rather than nowhere. Silent, but scheduled.
-      const sink = context.createGain()
-      sink.gain.value = 0
-
-      source.connect(worklet)
-      worklet.connect(sink)
-      sink.connect(context.destination)
+      const source = graph.context.createMediaStreamSource(stream)
+      source.connect(graph.worklet)
 
       // Losing the device (unplugged headset, revoked permission) ends the
       // track. Without this the graph stays up and silently produces zeroes.
       const [track] = stream.getAudioTracks()
       track?.addEventListener('ended', () => {
-        this.#teardown()
+        if (this.#stream !== stream) return
+        this.#detachStream()
         this.#callbacks.onStatus({
           status: 'error',
           message: 'The microphone was disconnected.',
@@ -232,56 +182,185 @@ export class MicrophoneCapture {
       })
 
       this.#stream = stream
-      this.#context = context
       this.#source = source
-      this.#worklet = worklet
-      this.#sink = sink
       this.#openDeviceId = deviceId
-      this.#streaming = false
-
-      if (context.state === 'suspended') await context.resume()
 
       this.#callbacks.onStatus({
         status: 'ready',
         deviceId: track?.getSettings().deviceId ?? deviceId,
-        sampleRate: context.sampleRate,
+        sampleRate: graph.context.sampleRate,
+        ...(fellBack ? { fallbackFrom: deviceId } : {}),
       })
     } catch (error) {
-      this.#teardown()
+      this.#detachStream()
       this.#callbacks.onStatus({ status: 'error', message: describeMicError(error) })
       throw error
     }
   }
 
+  /** The persistent half of the graph; built on first use. */
+  async #ensureGraph(): Promise<Graph | null> {
+    if (this.#graph && this.#graph.context.state !== 'closed') return this.#graph
+    this.#graph = null
+
+    const context = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE })
+    try {
+      await context.audioWorklet.addModule(processorUrl)
+    } catch (error) {
+      void context.close().catch(() => undefined)
+      throw error
+    }
+    if (this.#disposed) {
+      void context.close().catch(() => undefined)
+      return null
+    }
+
+    const worklet = new AudioWorkletNode(context, 'capture-processor', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [1],
+      channelCount: 1,
+      channelCountMode: 'explicit',
+      processorOptions: {
+        targetSampleRate: TARGET_SAMPLE_RATE,
+        frameSamples: FRAME_SAMPLES,
+      },
+    })
+
+    worklet.port.onmessage = (event: MessageEvent) => {
+      const message = event.data as {
+        type?: string
+        pcm?: ArrayBuffer
+        rms?: number
+        peak?: number
+        requestId?: number
+      } | null
+      if (message?.type === 'flushed' && message.requestId !== undefined) {
+        this.#callbacks.onFlushed?.(message.requestId)
+        return
+      }
+      if (message?.type === 'meter') {
+        // A graph with no stream attached meters silence; that is not the mic.
+        if (!this.#stream) return
+        this.#callbacks.onMeter(normaliseLevel(message.rms ?? 0), normaliseLevel(message.peak ?? 0))
+        return
+      }
+      if (message?.type !== 'frame' || !message.pcm) return
+      this.#callbacks.onFrame(message.pcm, message.pcm.byteLength / 4)
+    }
+
+    // A worklet is only pulled if it reaches the destination, so the graph
+    // ends in a muted gain node rather than nowhere. Silent, but scheduled.
+    const sink = context.createGain()
+    sink.gain.value = 0
+    worklet.connect(sink)
+    sink.connect(context.destination)
+
+    this.#graph = { context, worklet, sink }
+    this.#streaming = false
+    return this.#graph
+  }
+
   #setStreaming(streaming: boolean): void {
     if (this.#streaming === streaming) return
     this.#streaming = streaming
-    this.#worklet?.port.postMessage({ type: 'streaming', value: streaming })
+    this.#graph?.worklet.port.postMessage({ type: 'streaming', value: streaming })
+  }
+
+  /**
+   * Turn the microphone off and keep the graph. Leaving streaming also drops
+   * the worklet's half-filled frame, so none of this stream leaks into the
+   * next one. (Not `stop`: that ends the worklet for good.)
+   */
+  #detachStream(): void {
+    this.#setStreaming(false)
+    try {
+      this.#source?.disconnect()
+    } catch {
+      // Disconnecting an already-torn-down node is not worth reporting.
+    }
+    if (this.#stream) stopTracks(this.#stream)
+    this.#stream = null
+    this.#source = null
+    this.#openDeviceId = null
+    // Suspended rather than closed: a suspended context costs no CPU and
+    // resumes in a few milliseconds.
+    if (this.#graph && this.#graph.context.state === 'running') {
+      void this.#graph.context.suspend().catch(() => undefined)
+    }
   }
 
   #teardown(): void {
-    this.#worklet?.port.postMessage({ type: 'stop' })
-    if (this.#worklet) this.#worklet.port.onmessage = null
-
+    this.#detachStream()
+    const graph = this.#graph
+    this.#graph = null
+    if (!graph) return
+    graph.worklet.port.postMessage({ type: 'stop' })
+    graph.worklet.port.onmessage = null
     try {
-      this.#source?.disconnect()
-      this.#worklet?.disconnect()
-      this.#sink?.disconnect()
+      graph.worklet.disconnect()
+      graph.sink.disconnect()
     } catch {
-      // Disconnecting an already-torn-down graph is not worth reporting.
+      // As above.
     }
-
-    if (this.#stream) stopTracks(this.#stream)
-    if (this.#context) void this.#context.close().catch(() => undefined)
-
-    this.#stream = null
-    this.#context = null
-    this.#source = null
-    this.#worklet = null
-    this.#sink = null
-    this.#openDeviceId = null
-    this.#streaming = false
+    void graph.context.close().catch(() => undefined)
   }
+}
+
+interface Graph {
+  context: AudioContext
+  worklet: AudioWorkletNode
+  sink: GainNode
+}
+
+const MIC_CONSTRAINTS = {
+  channelCount: 1,
+  // Murmur wants the processed signal: these are the same filters a video
+  // call uses, and speech models are trained on that kind of audio far more
+  // than on a raw capsule feed.
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+} as const
+
+/**
+ * Open the chosen microphone, or the system default when it is gone.
+ *
+ * `deviceId: { exact }` throws when the device is unplugged, and every
+ * dictation used to fail until the user found the setting. A missing mic is
+ * not a reason to refuse to listen — the default one is almost always what
+ * the user would pick. Any other failure (permission, a busy device) is real
+ * and is not papered over.
+ */
+async function openMicrophone(
+  deviceId: string | null,
+): Promise<{ stream: MediaStream; fellBack: boolean }> {
+  if (!deviceId) {
+    return {
+      stream: await navigator.mediaDevices.getUserMedia({ audio: MIC_CONSTRAINTS, video: false }),
+      fellBack: false,
+    }
+  }
+  try {
+    return {
+      stream: await navigator.mediaDevices.getUserMedia({
+        audio: { ...MIC_CONSTRAINTS, deviceId: { exact: deviceId } },
+        video: false,
+      }),
+      fellBack: false,
+    }
+  } catch (error) {
+    if (!isMissingDevice(error)) throw error
+    return {
+      stream: await navigator.mediaDevices.getUserMedia({ audio: MIC_CONSTRAINTS, video: false }),
+      fellBack: true,
+    }
+  }
+}
+
+function isMissingDevice(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null)?.name
+  return name === 'OverconstrainedError' || name === 'NotFoundError'
 }
 
 function stopTracks(stream: MediaStream): void {

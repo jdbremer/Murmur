@@ -27,16 +27,23 @@ import { decideCue, restingStateOf } from './cues'
  * rather than a design: when capture misbehaves, the first question is always
  * "did the worklet actually start, and at what rate".
  */
+/** The longest the start cue waits for the first frame before playing anyway. */
+const START_CUE_WAIT_MS = 1_200
+
 export function AudioCapture(): React.JSX.Element {
   const [status, setStatus] = useState<AudioCaptureStatus>({ status: 'idle' })
   const [frames, setFrames] = useState(0)
   const frameCount = useRef(0)
+  /** Resolved by the next frame from the mic; see the cue effect. */
+  const frameWaiters = useRef(new Set<() => void>())
 
   useEffect(() => {
     const capture = new MicrophoneCapture({
       onFlushed: (requestId) => window.murmur.audio.reportFlushed({ requestId }),
       onFrame: (pcm, sampleCount) => {
         window.murmur.audio.sendFrame({ pcm, sampleCount, sampleRate: 16_000, ts: Date.now() })
+        for (const wake of frameWaiters.current) wake()
+        frameWaiters.current.clear()
         frameCount.current += 1
         // Throttled to ~1 Hz: this is a debug readout, not a meter, and
         // re-rendering on every 100 ms frame would be pure waste.
@@ -110,6 +117,16 @@ export function AudioCapture(): React.JSX.Element {
   useEffect(() => {
     const player = new CuePlayer()
     void player.warm()
+    const nextFrame = (timeoutMs: number): Promise<void> =>
+      new Promise((resolve) => {
+        const timer = setTimeout(done, timeoutMs)
+        function done(): void {
+          clearTimeout(timer)
+          frameWaiters.current.delete(done)
+          resolve()
+        }
+        frameWaiters.current.add(done)
+      })
 
     let enabled = true
     let previous: DictationState = 'idle'
@@ -142,7 +159,19 @@ export function AudioCapture(): React.JSX.Element {
       // Checked at the edge rather than in the player: a cue suppressed by the
       // setting still has to move the state forward, or the next transition
       // would be measured from a stale one.
-      if (cue !== null && enabled) void player.play(cue)
+      if (cue === null || !enabled) return
+      if (cue === 'stop') {
+        void player.play(cue)
+        return
+      }
+      // The start cue means "talk now", so it waits for the microphone to
+      // deliver audio. It used to play at key-down while getUserMedia was
+      // still opening (p50 426 ms, up to 1.9 s), and people started talking
+      // into a mic that was not on yet. Bounded, so a mic that never delivers
+      // still gets its cue — the error that follows explains the rest.
+      void nextFrame(START_CUE_WAIT_MS).then(() => {
+        if (previous === 'listening') void player.play('start')
+      })
     })
 
     return () => {

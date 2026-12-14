@@ -515,6 +515,8 @@ async function disposeModel(): Promise<void> {
   if (!current) return
   await current.encoder.release?.()
   await current.decoder?.release?.()
+  // The transducer's third session. Left out, every reload leaked one.
+  await current.joint?.release?.()
 }
 
 function main(): void {

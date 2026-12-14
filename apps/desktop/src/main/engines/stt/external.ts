@@ -17,7 +17,7 @@ import {
 } from '../types'
 import { averageLogProb, transcriptFromResponse, type TranscriptionResponse } from './transcript'
 import { encodeWav } from './wav'
-import { buildInitialPrompt } from './whisper-cpp'
+import { segmentPrompt } from './whisper-cpp'
 
 /**
  * Transcription against a user-supplied OpenAI-compatible endpoint (PLAN §6.1,
@@ -43,14 +43,21 @@ import { buildInitialPrompt } from './whisper-cpp'
  *    recording itself, before any text exists, and the polish wording ("sends
  *    transcripts to…") would understate it.
  *
- * One limit belongs to the server rather than to this class: Fermion's takes
- * 30 seconds of audio per request. A longer dictation comes back as an HTTP
- * error with the server's own words in the log — a failed utterance, never a
- * silently truncated one. Splitting long audio at pauses is a separate change,
- * and one that wants a server to measure against.
+ * Fermion's server takes 30 seconds of audio per request. The dictation path
+ * never sends it more: past 25 seconds the whole-utterance fallback decodes in
+ * chunks cut at pauses (`IncrementalTranscriber`'s `maxDecodeMs`).
+ *
+ * An endpoint that is down is probed again every {@link REPROBE_MS} and on
+ * wake from sleep, so starting the server after Murmur — or restarting it —
+ * brings dictation back without re-picking the model in the Hub.
  */
+/** How often an endpoint that was not answering is tried again. */
+const REPROBE_MS = 15_000
+
 export class ExternalSttEngine implements SttEngine {
   readonly id = 'external' as const
+  #reprobe: NodeJS.Timeout | null = null
+  #disposed = false
 
   readonly #status = new StatusHolder(EngineStatusSchema.parse({ state: 'idle', engine: null }))
   readonly #endpoint: ExternalEndpoint
@@ -91,6 +98,7 @@ export class ExternalSttEngine implements SttEngine {
 
     const warnings = endpointAudioWarnings(baseUrl)
     const probe = await this.#probe()
+    if (this.#disposed) return
     if (!probe.reachable) {
       this.#status.set({
         state: 'unavailable',
@@ -100,6 +108,7 @@ export class ExternalSttEngine implements SttEngine {
         detail: `${host} is not answering (${probe.detail}). Is the server running?`,
         warnings,
       })
+      this.#scheduleReprobe()
       return
     }
 
@@ -140,18 +149,31 @@ export class ExternalSttEngine implements SttEngine {
     // The OpenAI `prompt` field means what whisper-server's does — preceding
     // context the decoder conditions on — so the dictionary is biased the same
     // way. A server whose model has no such hook ignores it.
-    const prompt = buildInitialPrompt(options.vocabulary)
+    // The preceding text goes in too, as whisper-server gets it: without it a
+    // segment decoded at a pause is closed as a whole sentence, which is the
+    // 0.6.10 "false full stop" all over again.
+    const prompt = segmentPrompt(options.vocabulary, options.context)
     if (prompt) form.append('prompt', prompt)
 
-    const response = await this.#fetch(
-      `${endpointBase(this.#endpoint.baseUrl)}/v1/audio/transcriptions`,
-      {
-        method: 'POST',
-        headers: this.#authorization(),
-        body: form,
-        signal: options.signal ?? AbortSignal.timeout(TIMEOUTS.sidecarRequestMs),
-      },
-    )
+    let response: Response
+    try {
+      response = await this.#fetch(
+        `${endpointBase(this.#endpoint.baseUrl)}/v1/audio/transcriptions`,
+        {
+          method: 'POST',
+          headers: this.#authorization(),
+          body: form,
+          signal: options.signal ?? AbortSignal.timeout(TIMEOUTS.sidecarRequestMs),
+        },
+      )
+    } catch (error) {
+      // No answer at all (refused, unreachable) — not a cancel: the server
+      // went away. Say so in the status and start looking for it again, so
+      // the next press is refused up front instead of failing after the user
+      // has spoken.
+      if (!options.signal?.aborted) void this.#lost()
+      throw error
+    }
 
     if (!response.ok) {
       const detail = await errorBody(response)
@@ -176,12 +198,44 @@ export class ExternalSttEngine implements SttEngine {
   }
 
   async unload(): Promise<void> {
+    this.#cancelReprobe()
     this.#status.set({ state: 'idle', engine: null, modelId: null })
   }
 
   async dispose(): Promise<void> {
+    this.#disposed = true
     await this.unload()
     this.#status.clearListeners()
+  }
+
+  async checkHealth(reason: 'timeout' | 'resume'): Promise<void> {
+    if (reason === 'resume' || this.#status.get().state === 'unavailable') {
+      await this.load(null, { language: 'auto', vocabulary: [] })
+    }
+  }
+
+  async #lost(): Promise<void> {
+    if (this.#disposed || this.#status.get().state !== 'ready') return
+    const probe = await this.#probe()
+    if (probe.reachable || this.#disposed) return
+    await this.load(null, { language: 'auto', vocabulary: [] })
+  }
+
+  #scheduleReprobe(): void {
+    if (this.#reprobe !== null || this.#disposed) return
+    this.#reprobe = setTimeout(() => {
+      this.#reprobe = null
+      if (this.#disposed || this.#status.get().state !== 'unavailable') return
+      void this.load(null, { language: 'auto', vocabulary: [] }).catch((error: unknown) => {
+        this.#log.warn('re-checking the transcription endpoint failed:', error)
+      })
+    }, REPROBE_MS)
+    this.#reprobe.unref?.()
+  }
+
+  #cancelReprobe(): void {
+    if (this.#reprobe !== null) clearTimeout(this.#reprobe)
+    this.#reprobe = null
   }
 
   #authorization(): Record<string, string> {

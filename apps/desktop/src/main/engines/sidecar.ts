@@ -4,6 +4,8 @@ import { createServer } from 'node:net'
 import { accessSync, constants } from 'node:fs'
 import { dirname, join } from 'node:path'
 
+import { app } from 'electron'
+
 import { SIDECAR, TIMEOUTS } from '../config'
 import { createLogger, type Logger } from '../logging'
 import { loopbackFetch } from '../net/fetch'
@@ -141,13 +143,17 @@ export function sidecarSearchPaths(
   userDataPath?: string,
 ): string[] {
   const paths: string[] = []
-  const override = process.env['MURMUR_SIDECAR_DIR']
+  // Dev only (audit #40): a packaged build that honoured an environment
+  // variable here would run any binary it named, with the app's microphone
+  // and Accessibility grants. The repo's `.sidecars` is a dev path too.
+  const packaged = app?.isPackaged === true
+  const override = packaged ? undefined : process.env['MURMUR_SIDECAR_DIR']
   if (override) paths.push(override)
   paths.push(join(resourcesPath, 'bin'))
   // Where the in-app installer can actually write once the app is packaged:
   // the install directory itself is read-only for a standard user.
   if (userDataPath) paths.push(join(userDataPath, 'sidecars', 'bin'))
-  paths.push(join(appPath, '..', '..', '.sidecars', 'bin'))
+  if (!packaged) paths.push(join(appPath, '..', '..', '.sidecars', 'bin'))
   return paths
 }
 
@@ -458,6 +464,38 @@ export class SidecarProcess {
         this.#log.error('restart failed:', error)
       })
     }, backoff).unref?.()
+  }
+
+  /**
+   * Is the server answering? A running process can be wedged — deadlocked,
+   * or stuck after the machine slept — and only an HTTP round trip tells.
+   */
+  async probe(timeoutMs = 3_000): Promise<boolean> {
+    const baseUrl = this.baseUrl
+    const token = this.#token
+    if (this.#state !== 'running' || !baseUrl || !token) return false
+    try {
+      const response = await loopbackFetch(
+        `${baseUrl}/${this.spec.healthPath.replace(/^\//, '')}`,
+        { token, signal: AbortSignal.timeout(timeoutMs) },
+      )
+      return response.ok
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Kill a running server so the exit handler restarts it. For a server that
+   * is hung, or busy with work nobody is waiting for any more: whisper-server
+   * keeps decoding a request after its client gave up, and every dictation
+   * after a timeout queued behind the abandoned one.
+   */
+  recycle(reason: string): void {
+    const child = this.#child
+    if (!child || this.#stopping || this.#state !== 'running') return
+    this.#log.warn(`restarting: ${reason}`)
+    this.#signal(child, 'SIGKILL')
   }
 
   /** Stop the child: SIGTERM, then SIGKILL if it is still there. */

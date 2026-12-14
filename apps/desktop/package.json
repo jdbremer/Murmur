@@ -11,7 +11,7 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
-    "typecheck": "tsc -p tsconfig.node.json && tsc -p tsconfig.web.json",
+    "typecheck": "tsc -p tsconfig.node.json && tsc -p tsconfig.web.json && tsc -p tsconfig.test-dom.json",
     "test": "vitest run",
     "sidecars:dir": "node ../../scripts/sidecars/check.mjs",
     "pack:mac": "npm run sidecars:dir && bash ../../scripts/sidecars/build-audio-tap.sh && electron-vite build && electron-builder --mac --config electron-builder.yml --publish never",

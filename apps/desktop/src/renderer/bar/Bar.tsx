@@ -263,6 +263,28 @@ export function Bar(): React.JSX.Element | null {
   const panelRef = useRef<HTMLDivElement | null>(null)
   const zoneRef = useRef<HTMLDivElement | null>(null)
   const interactiveRef = useRef(false)
+
+  // A press while the last dictation is still finishing is ignored by main.
+  // Before, nothing at all happened and people spoke a whole sentence into
+  // nothing. A small "not yet" head-shake says the press was heard. On
+  // `translate`, not `transform`, so it composes with the pill's own spring
+  // rather than overriding it; skipped under reduced motion, where the
+  // processing state on screen already says why.
+  useEffect(() => {
+    return window.murmur.dictation.onBusy(() => {
+      if (reducedMotion) return
+      pillRef.current?.animate(
+        [
+          { translate: '0px 0px' },
+          { translate: '-4px 0px' },
+          { translate: '4px 0px' },
+          { translate: '-2px 0px' },
+          { translate: '0px 0px' },
+        ],
+        { duration: 280, easing: 'ease-out' },
+      )
+    })
+  }, [reducedMotion])
   /**
    * Whether the cluster is up, as the *mouse handler* sees it.
    *

@@ -8,9 +8,18 @@ import {
   frameZcr,
   levelFromFrame,
   SilenceTracker,
+  softSpeechRegion,
   trimSilence,
 } from '../src/main/audio/vad'
-import { concat, roomTone, silence, speechLike, tone } from './helpers/pcm'
+import {
+  concat,
+  roomTone,
+  samplesFor,
+  seededRandom,
+  silence,
+  speechLike,
+  tone,
+} from './helpers/pcm'
 
 /** An arbitrary trailing-silence window: this exercises the tracker's
  *  contract, not a product policy (hands-free no longer finalises on silence,
@@ -195,5 +204,46 @@ describe('levelFromFrame', () => {
     const loud = levelFromFrame(new Float32Array(320).fill(0.3))
     expect(loud).toBeGreaterThan(quiet)
     expect(quiet).toBeGreaterThan(0)
+  })
+})
+
+describe('the soft pass, for speech the strict gate cannot hear', () => {
+  /**
+   * Whisper-shaped: lightly filtered noise crossing zero ~0.43 times a
+   * sample — above the strict gate's voiced band (0.35), short of white
+   * noise (~0.5). Well above the room, yet not "speech" to the strict gate.
+   */
+  function whisper(ms: number, amplitude = 0.02, seed = 3): Float32Array {
+    const random = seededRandom(seed)
+    const out = new Float32Array(samplesFor(ms))
+    let previous = 0
+    for (let index = 0; index < out.length; index += 1) {
+      previous = 0.3 * previous + 0.7 * (random() * 2 - 1)
+      out[index] = previous * amplitude * 2
+    }
+    return out
+  }
+
+  it('keeps whispered speech the strict gate calls silent', () => {
+    const pcm = concat(roomTone(1_000), whisper(2_000), roomTone(1_000))
+    expect(analyse(pcm).speechStart).toBeNull()
+
+    const trimmed = trimSilence(pcm, AUDIO.sampleRate)
+    expect(trimmed.silent).toBe(false)
+    expect(trimmed.soft).toBe(true)
+    expect(trimmed.speechMs).toBeGreaterThan(1_500)
+  })
+
+  it('still calls a steady fan silent: it sets the floor rather than rising above it', () => {
+    expect(trimSilence(whisper(4_000, 0.01), AUDIO.sampleRate).silent).toBe(true)
+  })
+
+  it('still calls a single bang silent: too short to be speech', () => {
+    const pcm = concat(roomTone(1_500), whisper(120, 0.2), roomTone(1_500))
+    expect(trimSilence(pcm, AUDIO.sampleRate).silent).toBe(true)
+  })
+
+  it('leaves room tone silent', () => {
+    expect(softSpeechRegion(roomTone(3_000), AUDIO.sampleRate)).toBeNull()
   })
 })

@@ -26,7 +26,7 @@ import {
 import { isPreempted } from '../engines/gate'
 import { stripThinking } from '../engines/polish/prompt'
 import type { PolishEngine } from '../engines/types'
-import { createLogger, type Logger } from '../logging'
+import { createLogger, redact, type Logger } from '../logging'
 import type { AskRepository } from '../store/repositories'
 import type { RetrievalRepository } from '../store/retrieval'
 
@@ -203,7 +203,7 @@ export class AskService {
       .at(-1)
     const plan = planAsk(question, now, { previousQuestion: earlier?.content ?? null })
     if (plan.followUp && plan.query !== question) {
-      this.#log.info(`follow-up; searching ${JSON.stringify(plan.query)}`)
+      this.#log.info(`follow-up; searching ${redact(plan.query)}`)
     }
     this.#setStatus(conversationId, 'searching', plan.window?.label ?? '')
     // Cheap when nothing changed — one `stat` per meeting — so it runs before

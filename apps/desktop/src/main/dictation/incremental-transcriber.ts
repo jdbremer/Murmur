@@ -3,6 +3,7 @@ import { AUDIO, DICTATION_STREAM, TIMEOUTS } from '../config'
 import type { UtteranceBuffer } from '../audio/buffer'
 import { SilenceTracker, trimSilence } from '../audio/vad'
 import { abortable } from '../engines/abort'
+import { stripHallucinatedTail } from '../engines/stt/transcript'
 
 interface IncrementalOptions {
   buffer: UtteranceBuffer
@@ -16,6 +17,14 @@ interface IncrementalOptions {
    * each segment once, for engines whose cost grows with the audio's length.
    */
   windowMs?: number
+  /**
+   * The longest stretch sent in one request by the whole-utterance fallback.
+   * Unset sends it all at once, which suits whisper-server: it walks its own
+   * 30-second windows with context. Engines without that (the ONNX decoders)
+   * either truncate — Moonshine stops at 194 tokens, about a minute of speech,
+   * and reported it to nobody — or pay memory that grows with the audio.
+   */
+  maxDecodeMs?: number
 }
 
 /**
@@ -56,9 +65,31 @@ export class IncrementalTranscriber {
   #sealed = false
   #lastSpeech = 0
   #finalPcm: Float32Array | null = null
+  /** Confidence of each accepted decode, for judging the tail (audit #35). */
+  readonly #scores: number[] = []
 
   constructor(options: IncrementalOptions) {
     this.#options = options
+  }
+
+  /**
+   * What has been recognised so far. When a dictation fails after release this
+   * is still the user's words, up to the last decoded pause, and is worth
+   * keeping with the audio.
+   */
+  get text(): string {
+    return this.#text
+  }
+
+  /**
+   * Samples of `total` that `finish` would still have to decode: everything
+   * after the last decoded pause, or all of it once a partial has failed and
+   * the whole utterance will be decoded again. The release budget scales with
+   * this, because a fixed one cannot hold for both a one-second tail and five
+   * minutes decoded from scratch.
+   */
+  pendingSamples(total: number): number {
+    return this.#failed || this.#covered === 0 ? total : Math.max(0, total - this.#covered)
   }
 
   push(frame: Float32Array): void {
@@ -92,11 +123,46 @@ export class IncrementalTranscriber {
         }
       }
       const trimmed = trimSilence(pcm, AUDIO.sampleRate)
+      const maxSamples = ((this.#options.maxDecodeMs ?? 0) * AUDIO.sampleRate) / 1000
+      if (maxSamples > 0 && trimmed.pcm.length > maxSamples) {
+        return await this.#decodeInChunks(trimmed.pcm, maxSamples)
+      }
       const result = await this.#options.transcribe(trimmed.pcm, this.#options.signal, '')
       return { ...result, durationMs: this.#durationMs + result.durationMs }
     } finally {
       this.#finalPcm = null
     }
+  }
+
+  /**
+   * The whole-utterance fallback for engines that cannot take it in one go.
+   * Each cut lands on the quietest 20 ms in the last third of a chunk, so it
+   * falls between words wherever the speaker left any gap at all, and the
+   * pieces are joined the same way pause-separated segments are.
+   */
+  async #decodeInChunks(pcm: Float32Array, maxSamples: number): Promise<Transcript> {
+    const frame = Math.round(AUDIO.sampleRate * 0.02)
+    let text = ''
+    let durationMs = this.#durationMs
+    let start = 0
+    while (start < pcm.length) {
+      let end = Math.min(pcm.length, start + maxSamples)
+      if (end < pcm.length)
+        end = quietestCut(pcm, start + Math.floor(maxSamples * 0.66), end, frame)
+      const piece = trimSilence(pcm.subarray(start, end), AUDIO.sampleRate)
+      if (!piece.silent && piece.pcm.length > 0) {
+        const result = await this.#options.transcribe(
+          piece.pcm,
+          this.#options.signal,
+          contextFor(text),
+        )
+        this.#options.signal.throwIfAborted()
+        durationMs += result.durationMs
+        text = joinAtPause(text, result.text)
+      }
+      start = end
+    }
+    return { text, durationMs, avgLogProb: null }
   }
 
   #pump(): void {
@@ -151,13 +217,30 @@ export class IncrementalTranscriber {
         )
         this.#options.signal.throwIfAborted()
         this.#durationMs += result.durationMs
-        if (!result.text.trim()) throw new Error('Empty partial transcription')
-        const joined =
-          this.#windowHard && this.#closed
-            ? reconcileOverlap(this.#closed, result.text)
-            : joinAtPause(this.#closed, result.text)
-        if (joined === null) throw new Error('Uncertain transcript overlap')
-        this.#text = joined
+        // Nothing recognised in audio the VAD called voiced: a cough, a breath,
+        // a laugh. That is nothing said, not a failure. Treating it as one used
+        // to switch incremental decoding off for the rest of the utterance and
+        // send all of it through one decode at release — slow for anything
+        // long, and the road to a timeout that lost the lot. `#text` is kept as
+        // it was: an empty re-decode of a window says nothing about the words
+        // an earlier decode of it found.
+        // The tail after release is decoded on its own, as a single segment,
+        // so the engine's own guard — which compares a suspect last segment
+        // with the ones before it — never sees the speech it follows, and a
+        // "Thank you." dreamt up in the trailing silence went straight in.
+        // Run the same guard here with the text before it as that context.
+        const invented = final && this.#isInventedTail(result)
+        if (result.text.trim() && !invented) {
+          if (typeof result.avgLogProb === 'number' && Number.isFinite(result.avgLogProb)) {
+            this.#scores.push(result.avgLogProb)
+          }
+          const joined =
+            this.#windowHard && this.#closed
+              ? reconcileOverlap(this.#closed, result.text)
+              : joinAtPause(this.#closed, result.text)
+          if (joined === null) throw new Error('Uncertain transcript overlap')
+          this.#text = joined
+        }
       }
       this.#covered = end
       this.#hardBoundary = hard && !silent
@@ -170,9 +253,40 @@ export class IncrementalTranscriber {
     }
   }
 
+  /**
+   * Would {@link stripHallucinatedTail} drop this tail if it had arrived as
+   * the last segment of one decode? The text before it stands in as the
+   * earlier segment, carrying the median confidence of the decodes so far.
+   */
+  #isInventedTail(result: Transcript): boolean {
+    if (!this.#closed.trim()) return false
+    const scores = [...this.#scores].sort((a, b) => a - b)
+    const baseline = scores.length > 0 ? scores[Math.floor(scores.length / 2)]! : undefined
+    const stripped = stripHallucinatedTail([
+      { text: this.#closed, avgLogProb: baseline },
+      { text: result.text, avgLogProb: result.avgLogProb ?? undefined },
+    ])
+    return stripped.dropped !== null
+  }
+
   #slice(start: number, end: number): Float32Array {
     return this.#finalPcm?.slice(start, end) ?? this.#options.buffer.snapshot(start, end)
   }
+}
+
+/** Start of the 20 ms frame with the least energy in `[from, to)`, or `to` if none fits. */
+function quietestCut(pcm: Float32Array, from: number, to: number, frame: number): number {
+  let best = to
+  let bestEnergy = Infinity
+  for (let at = Math.max(0, from); at + frame <= to; at += frame) {
+    let energy = 0
+    for (let i = at; i < at + frame; i++) energy += pcm[i]! * pcm[i]!
+    if (energy < bestEnergy) {
+      bestEnergy = energy
+      best = at
+    }
+  }
+  return best
 }
 
 /** A closing full stop or ellipsis, not "?" or "!", which a pause rarely invents. */

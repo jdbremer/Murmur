@@ -57,6 +57,8 @@ export interface MurmurApi {
     subscribe(listener: (event: Evt<'dictation.state'>) => void): Unsubscribe
     /** High-rate mic amplitude, separate from state transitions. */
     onLevel(listener: (event: Evt<'audio.level'>) => void): Unsubscribe
+    /** A press arrived while the last dictation was still finishing. */
+    onBusy(listener: (event: Evt<'dictation.busy'>) => void): Unsubscribe
     cancel(): Promise<void>
     startHandsFree(): Promise<void>
     stopHandsFree(): Promise<void>
@@ -161,6 +163,15 @@ export interface MurmurApi {
     subscribe(listener: (stats: Evt<'history.changed'>) => void): Unsubscribe
   }
 
+  /** Dictations that failed after the user had spoken, kept for a retry. */
+  readonly rescue: {
+    list(): Promise<Res<'rescue.list'>>
+    retry(request: Req<'rescue.retry'>): Promise<Res<'rescue.retry'>>
+    copy(request: Req<'rescue.copy'>): Promise<Res<'rescue.copy'>>
+    discard(request: Req<'rescue.discard'>): Promise<void>
+    subscribe(listener: (items: Evt<'rescue.changed'>) => void): Unsubscribe
+  }
+
   /**
    * Getting your data out, and back in (PLAN §10.5).
    *
@@ -185,6 +196,13 @@ export interface MurmurApi {
     get(): Promise<Res<'insights.get'>>
     /** Zero every counter; returns the (now empty) insights. */
     reset(): Promise<Res<'insights.reset'>>
+    /** Failures by stage over the last 30 days. */
+    reliability(): Promise<Res<'insights.reliability'>>
+  }
+  readonly diagnostics: {
+    /** Save a redacted diagnostic report; resolves to where it went. */
+    export(): Promise<Res<'diagnostics.export'>>
+    openLogs(): Promise<Res<'diagnostics.openLogs'>>
   }
 
   readonly notes: {

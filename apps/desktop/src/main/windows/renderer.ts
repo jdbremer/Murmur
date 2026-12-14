@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import type { BrowserWindow } from 'electron'
+import { app, type BrowserWindow } from 'electron'
 
 /** The four renderer entry points declared in electron.vite.config.ts. */
 export type RendererName = 'hub' | 'bar' | 'audio' | 'notes'
@@ -13,7 +13,10 @@ export const PRELOAD_PATH = join(__dirname, '../preload/index.js')
  * under `out/renderer/<name>/`.
  */
 export function loadRenderer(window: BrowserWindow, name: RendererName): Promise<void> {
-  const devServerUrl = process.env['ELECTRON_RENDERER_URL']
+  // Dev only (audit #40). A packaged build that honoured this would load its
+  // privileged windows — preload bridge and all — from any URL that a login
+  // item or `launchctl setenv` put in the environment.
+  const devServerUrl = app.isPackaged ? undefined : process.env['ELECTRON_RENDERER_URL']
   if (devServerUrl) {
     return window.loadURL(`${devServerUrl}/${name}/index.html`)
   }

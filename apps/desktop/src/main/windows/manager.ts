@@ -5,6 +5,16 @@ import { anchorBar, createBarWindow, keepBarEverywhere, repositionBar } from './
 import { DEFAULT_BAR_LAYOUT, type BarLayout } from './bar-layout'
 import { createHubWindow } from './hub'
 import { createNotesWindow } from './notes'
+import { superviseRenderer } from './supervise'
+import { createLogger } from '../logging'
+
+/** What main wants to hear when an always-on renderer dies and comes back. */
+export interface RendererHooks {
+  audioGone?: () => void
+  audioRecovered?: () => void
+}
+
+const log = createLogger('windows')
 
 /**
  * Owns the four windows and hands out their web contents.
@@ -25,10 +35,12 @@ export class WindowManager {
    * the user can switch style or corner at any moment.
    */
   #barLayout: () => BarLayout = () => DEFAULT_BAR_LAYOUT
+  #hooks: RendererHooks = {}
 
   /** Create the always-on windows. Call once, after `app.whenReady()`. */
-  start(barLayout?: () => BarLayout): void {
+  start(barLayout?: () => BarLayout, hooks: RendererHooks = {}): void {
     if (barLayout) this.#barLayout = barLayout
+    this.#hooks = hooks
     this.bar()
     this.audio()
 
@@ -42,6 +54,7 @@ export class WindowManager {
   hub(): BrowserWindow {
     if (!this.#hub || this.#hub.isDestroyed()) {
       this.#hub = createHubWindow()
+      superviseRenderer(this.#hub, { name: 'hub', log })
       // Packaged macOS builds are LSUIElement: no Dock icon by default. Give
       // the app one for as long as the Hub is open — with it come the app menu
       // (⌘Q, Edit shortcuts) and the Dock's own Quit, so even a user whose
@@ -105,6 +118,9 @@ export class WindowManager {
   bar(): BrowserWindow {
     if (!this.#bar || this.#bar.isDestroyed()) {
       this.#bar = createBarWindow(this.#barLayout())
+      // The Bar reads the live dictation state when it loads, so a reload is
+      // the whole recovery.
+      superviseRenderer(this.#bar, { name: 'bar', log })
       this.#bar.on('closed', () => {
         this.#bar = null
       })
@@ -215,6 +231,7 @@ export class WindowManager {
   notes(): BrowserWindow {
     if (!this.#notes || this.#notes.isDestroyed()) {
       this.#notes = createNotesWindow()
+      superviseRenderer(this.#notes, { name: 'scratchpad', log })
       // Same Dock reasoning as the Hub: while a real window of ours is open the
       // app needs a Dock icon, and with it the app menu — ⌘W, ⌘Q, and the Edit
       // shortcuts a text editor is unusable without. And the same window-level
@@ -247,6 +264,12 @@ export class WindowManager {
   audio(): BrowserWindow {
     if (!this.#audio || this.#audio.isDestroyed()) {
       this.#audio = createAudioWindow()
+      superviseRenderer(this.#audio, {
+        name: 'capture',
+        log,
+        onGone: () => this.#hooks.audioGone?.(),
+        onRecovered: () => this.#hooks.audioRecovered?.(),
+      })
       this.#audio.on('closed', () => {
         this.#audio = null
       })

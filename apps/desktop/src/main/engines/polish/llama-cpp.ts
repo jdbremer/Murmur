@@ -25,6 +25,7 @@ import { ChatClient, endpointWarnings } from './client'
 import { unwrapModelOutput, unwrapTranscript } from './prompt'
 import { phraseReuseArgs, serverHelp } from './capabilities'
 import { abortable } from '../abort'
+import { inferenceThreads } from '../threads'
 
 /**
  * The bundled `llama.cpp` server, used for local polishing (PLAN §7.1).
@@ -245,6 +246,17 @@ export class LlamaCppPolishEngine implements PolishEngine {
     }
   }
 
+  /**
+   * llama-server stops generating when its client disconnects, so a timed-out
+   * polish frees the slot by itself; only a server that no longer answers at
+   * all needs restarting.
+   */
+  async checkHealth(): Promise<void> {
+    const sidecar = this.#sidecar
+    if (!sidecar || sidecar.info().state !== 'running') return
+    if (!(await sidecar.probe())) sidecar.recycle('not answering its health check')
+  }
+
   async unload(): Promise<void> {
     this.#epoch++
     this.#lifetime.abort()
@@ -345,7 +357,7 @@ export class LlamaCppPolishEngine implements PolishEngine {
         '--ctx-size',
         String(this.#options.contextSize ?? 4096),
         '--threads',
-        String(this.#options.threads ?? 4),
+        String(this.#options.threads ?? inferenceThreads()),
         // Everything runs on Metal where available; harmless elsewhere.
         '--n-gpu-layers',
         '999',

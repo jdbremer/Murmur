@@ -105,6 +105,38 @@ export const DictationErrorCodeSchema = z.enum([
 export type DictationErrorCode = z.infer<typeof DictationErrorCodeSchema>
 
 /**
+ * A dictation that did not make it into the user's app, kept so its words are
+ * not lost: the audio, and whatever text had been recognised by then.
+ *
+ * Every failure after the user has spoken ends here rather than in a cleared
+ * buffer — a timeout on a long dictation, an engine that crashed mid-request,
+ * a quit mid-pipeline, a long hands-free take discarded with one Esc. The Hub
+ * lists them with "Transcribe again", "Copy" and "Discard".
+ */
+export const RescuedDictationSchema = z.object({
+  id: z.string(),
+  ts: z.number().int(),
+  reason: DictationErrorCodeSchema,
+  /** What the user was told when it failed. */
+  message: z.string(),
+  /** Recognised before the failure; may be the whole thing or only its start. */
+  text: z.string().nullable(),
+  /** Audio is kept on disk; false when only text survived. */
+  hasAudio: z.boolean(),
+  durationMs: z.number().int().nonnegative(),
+  appName: z.string().nullable(),
+  appCategory: AppCategorySchema,
+})
+export type RescuedDictation = z.infer<typeof RescuedDictationSchema>
+
+/** What "Transcribe again" produced: saved to history, and copied for pasting. */
+export const RescueRecoveredSchema = z.object({
+  text: z.string(),
+  copied: z.boolean(),
+})
+export type RescueRecovered = z.infer<typeof RescueRecoveredSchema>
+
+/**
  * What the *pill* says for each failure — two or three words, never a sentence.
  *
  * The pill is a glance surface a few hundred pixels wide, and the `message` on
@@ -238,7 +270,13 @@ export type AudioDeviceList = z.infer<typeof AudioDeviceListSchema>
 /** Lifecycle reports from the hidden capture renderer. */
 export const AudioCaptureStatusSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('idle') }),
-  z.object({ status: z.literal('ready'), deviceId: z.string().nullable(), sampleRate: z.number() }),
+  z.object({
+    status: z.literal('ready'),
+    deviceId: z.string().nullable(),
+    sampleRate: z.number(),
+    /** The chosen mic was missing, so the system default is in use instead. */
+    fallbackFrom: z.string().nullable().optional(),
+  }),
   z.object({ status: z.literal('error'), message: z.string().min(1) }),
 ])
 export type AudioCaptureStatus = z.infer<typeof AudioCaptureStatusSchema>

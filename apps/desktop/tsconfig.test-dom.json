@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["vite/client", "node"]
+  },
+  // Tests of renderer code that touches DOM types (Web Audio, MediaStream).
+  // Kept out of tsconfig.node.json, which has no DOM lib.
+  "include": ["test/dom/**/*.ts", "src/renderer/env.d.ts"]
+}

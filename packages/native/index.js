@@ -28,8 +28,17 @@ function createStub(reason) {
     hotkeyPhysicallyDown() {
       return false
     },
+    // "Alive" when unknown: a build that cannot answer must never make the
+    // bridge restart a working listener on a timer.
+    hotkeyListenerHealth() {
+      return { alive: true, canUpgrade: false }
+    },
     sendPasteShortcut() {
       return { ok: false, error: reason }
+    },
+    // False sends the caller to a plain clipboard write.
+    writeTransientText() {
+      return false
     },
     insertTextViaAccessibility() {
       return { ok: false, error: reason }
@@ -85,7 +94,9 @@ function fromBinding(binding) {
     stopHotkeyListener: adopt(binding, stub, 'stopHotkeyListener'),
     releaseHotkeyLatch: adopt(binding, stub, 'releaseHotkeyLatch'),
     hotkeyPhysicallyDown: adopt(binding, stub, 'hotkeyPhysicallyDown'),
+    hotkeyListenerHealth: adopt(binding, stub, 'hotkeyListenerHealth'),
     sendPasteShortcut: adopt(binding, stub, 'sendPasteShortcut'),
+    writeTransientText: adopt(binding, stub, 'writeTransientText'),
     insertTextViaAccessibility: adopt(binding, stub, 'insertTextViaAccessibility'),
     getSelectedText: adopt(binding, stub, 'getSelectedText'),
     getTextBeforeCursor: adopt(binding, stub, 'getTextBeforeCursor'),

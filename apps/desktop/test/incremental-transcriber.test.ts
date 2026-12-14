@@ -8,15 +8,18 @@ import {
 } from '../src/main/dictation/incremental-transcriber'
 import { concat, roomTone, speechLike } from './helpers/pcm'
 
-function harness(outputs: string[], windowMs = 0) {
+type Output = string | { text: string; avgLogProb: number | null }
+
+function harness(outputs: Output[], windowMs = 0) {
   const buffer = new UtteranceBuffer()
   const abort = new AbortController()
   const partials: string[] = []
-  const transcribe = vi.fn(async (_pcm: Float32Array, _signal: AbortSignal, _context: string) => ({
-    text: outputs.shift() ?? '',
-    durationMs: 20,
-    avgLogProb: null,
-  }))
+  const transcribe = vi.fn(async (_pcm: Float32Array, _signal: AbortSignal, _context: string) => {
+    const next = outputs.shift() ?? ''
+    return typeof next === 'string'
+      ? { text: next, durationMs: 20, avgLogProb: null }
+      : { ...next, durationMs: 20 }
+  })
   const stream = new IncrementalTranscriber({
     buffer,
     signal: abort.signal,
@@ -175,6 +178,95 @@ describe('transcription during recording', () => {
     h.feed(speechLike(60_000))
     expect(h.transcribe).toHaveBeenCalledTimes(1)
     h.abort.abort()
+  })
+})
+
+describe('when a partial comes back empty or the fallback is long', () => {
+  it('treats an empty decode of a voiced segment as nothing said, not a failure', async () => {
+    // A cough between two sentences: VAD hears it, the model hears nothing.
+    const h = harness(['Ship it on Tuesday.', '', 'and tell Morgan.'])
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toHaveLength(1))
+    h.feed(concat(speechLike(700), roomTone(900)))
+    await vi.waitFor(() => expect(h.transcribe).toHaveBeenCalledTimes(2))
+    h.feed(speechLike(1200))
+    const result = await h.stream.finish(h.buffer.drain())
+    // Incremental decoding carried on: three segment decodes, no whole-utterance redo.
+    expect(h.transcribe).toHaveBeenCalledTimes(3)
+    expect(result.text).toBe('Ship it on Tuesday and tell Morgan.')
+  })
+
+  it('reports how much audio is still undecoded, and keeps the text so far', async () => {
+    const h = harness(['Ship it on Tuesday.'])
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toHaveLength(1))
+    h.feed(speechLike(1000))
+    const total = h.buffer.sampleCount
+    expect(h.stream.text).toBe('Ship it on Tuesday.')
+    const pending = h.stream.pendingSamples(total)
+    expect(pending).toBeGreaterThan(0)
+    expect(pending).toBeLessThan(total)
+  })
+
+  it('splits the whole-utterance fallback for engines that cannot take it whole', async () => {
+    const buffer = new UtteranceBuffer()
+    const abort = new AbortController()
+    const lengths: number[] = []
+    const transcribe = vi.fn(async (pcm: Float32Array) => {
+      lengths.push(pcm.length)
+      return { text: `piece ${lengths.length}`, durationMs: 5, avgLogProb: null }
+    })
+    const stream = new IncrementalTranscriber({
+      buffer,
+      signal: abort.signal,
+      transcribe,
+      onSpeech: () => undefined,
+      onPartial: () => undefined,
+      maxDecodeMs: 2_000,
+    })
+    // Released before any pause, so nothing was decoded during the hold.
+    const result = await stream.finish(speechLike(5_000))
+    expect(transcribe.mock.calls.length).toBeGreaterThanOrEqual(3)
+    expect(Math.max(...lengths)).toBeLessThanOrEqual(16 * 2_000)
+    expect(result.text).toBe(lengths.map((_, index) => `piece ${index + 1}`).join(' '))
+  })
+})
+
+describe('an invented tail after release (audit #35)', () => {
+  // The tail is decoded on its own, so the engine's guard — which needs the
+  // segments before it — could never strip a "Thank you." from it.
+
+  it('drops a filler Whisper invents in the trailing silence', async () => {
+    const h = harness(['Ship it on Tuesday.', 'Thank you.'])
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toHaveLength(1))
+    h.feed(speechLike(600))
+    const result = await h.stream.finish(h.buffer.drain())
+    expect(result.text).toBe('Ship it on Tuesday.')
+  })
+
+  it('keeps one said as confidently as the rest', async () => {
+    const h = harness([
+      { text: 'Ship it on Tuesday.', avgLogProb: -0.2 },
+      { text: 'Thank you.', avgLogProb: -0.21 },
+    ])
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toHaveLength(1))
+    h.feed(speechLike(600))
+    const result = await h.stream.finish(h.buffer.drain())
+    expect(result.text).toBe('Ship it on Tuesday. Thank you.')
+  })
+
+  it('drops one far less confident than the speech before it', async () => {
+    const h = harness([
+      { text: 'Ship it on Tuesday.', avgLogProb: -0.2 },
+      { text: 'Thank you.', avgLogProb: -0.9 },
+    ])
+    h.feed(concat(speechLike(1500), roomTone(900)))
+    await vi.waitFor(() => expect(h.partials).toHaveLength(1))
+    h.feed(speechLike(600))
+    const result = await h.stream.finish(h.buffer.drain())
+    expect(result.text).toBe('Ship it on Tuesday.')
   })
 })
 

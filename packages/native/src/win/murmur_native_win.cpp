@@ -463,6 +463,16 @@ struct HotkeyEventPayload {
 
 std::atomic<bool> gListening{false};
 std::atomic<bool> gHotkeyDown{false};
+// Set when the latch is released while the key is still physically held (Esc
+// or a failure mid-hold). Clearing `gHotkeyDown` alone let the very next
+// auto-repeat read as a fresh press, so a cancel restarted recording — and a
+// failure at key-down looped at the repeat rate, about 30 times a second.
+// Edges are ignored until the key comes up.
+std::atomic<bool> gIgnoreUntilUp{false};
+std::atomic<double> gIgnoredAt{0.0};
+// Longer than Windows' longest initial repeat delay (1 s). A "down" this long
+// after the last ignored one is a new press whose up the hook never saw.
+constexpr double kIgnoreRepeatGapSeconds = 1.2;
 std::atomic<bool> gCtrlHeld{false};
 std::atomic<bool> gAltHeld{false};
 
@@ -494,7 +504,8 @@ void EmitHotkeyEvent(int type, double timestamp) {
   napi_status status = gCallback.NonBlockingCall(
       payload, [](Napi::Env env, Napi::Function callback, HotkeyEventPayload* data) {
         Napi::Object event = Napi::Object::New(env);
-        const char* name = data->type == 0 ? "down" : (data->type == 1 ? "up" : "doubleTap");
+        static const char* const kNames[] = {"down", "up", "doubleTap", "chord"};
+        const char* name = data->type >= 0 && data->type <= 3 ? kNames[data->type] : "down";
         event.Set("type", Napi::String::New(env, name));
         event.Set("timestamp", Napi::Number::New(env, data->timestamp * 1000.0));
         delete data;
@@ -506,8 +517,26 @@ void EmitHotkeyEvent(int type, double timestamp) {
   if (status != napi_ok) delete payload;
 }
 
+// True while edges belong to a hold whose latch was released (see above).
+// Consumes the up that ends it.
+bool IgnoringEdge(bool down) {
+  if (!gIgnoreUntilUp.load()) return false;
+  const double now = NowSeconds();
+  if (!down) {
+    gIgnoreUntilUp.store(false);
+    return true;
+  }
+  if (now - gIgnoredAt.load() < kIgnoreRepeatGapSeconds) {
+    gIgnoredAt.store(now);
+    return true;
+  }
+  gIgnoreUntilUp.store(false);
+  return false;
+}
+
 void HandleEdge(bool down) {
   const double now = NowSeconds();
+  if (IgnoringEdge(down)) return;
 
   if (down) {
     if (gHotkeyDown.exchange(true)) return;  // auto-repeat; already down
@@ -584,10 +613,50 @@ void InjectKeyUp(WORD vk) {
   SendInput(1, &input, sizeof(INPUT));
 }
 
+bool IsModifierVk(DWORD vk) {
+  switch (vk) {
+    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+    case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+    case VK_MENU: case VK_LMENU: case VK_RMENU:
+    case VK_LWIN: case VK_RWIN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Is `vk` one of the keys the configured hotkey itself is made of?
+bool IsHotkeyOwnKey(DWORD vk) {
+  switch (gConfig.kind) {
+    case HotkeyKind::CtrlSpace:
+    case HotkeyKind::AltSpace:
+      return vk == VK_SPACE;
+    case HotkeyKind::CapsLock:
+      return vk == VK_CAPITAL;
+    case HotkeyKind::Custom:
+      return gConfig.customVk >= 0 && static_cast<int>(vk) == gConfig.customVk;
+    default:
+      return false;
+  }
+}
+
+// Another key went down while the hotkey is held: a shortcut that uses the
+// hotkey as a modifier (Right Ctrl+C), not a dictation. Reported once per
+// press, and never which key (PLAN §10.5). Clearing gDownAt makes the up edge
+// read as "not a tap", so two quick chords cannot latch hands-free.
+void NoteChord(const KBDLLHOOKSTRUCT* kb, bool down) {
+  if (!down || !gHotkeyDown.load() || gDownAt <= 0.0 || gIgnoreUntilUp.load()) return;
+  if (IsModifierVk(kb->vkCode) || IsHotkeyOwnKey(kb->vkCode)) return;
+  gDownAt = 0.0;
+  gLastPressWasTap = false;
+  EmitHotkeyEvent(3, NowSeconds());
+}
+
 // Returns true when the event should be swallowed (targeted suppression).
 bool ProcessHotkeyEvent(const KBDLLHOOKSTRUCT* kb) {
   UpdateModifierState(kb);
   const bool down = IsKeyDownEvent(kb);
+  NoteChord(kb, down);
 
   switch (gConfig.kind) {
     case HotkeyKind::RightCtrl: {
@@ -611,6 +680,9 @@ bool ProcessHotkeyEvent(const KBDLLHOOKSTRUCT* kb) {
           HandleEdge(true);
           return true;  // swallow Space so the chord does not type a space
         }
+        // The up that ends a cancelled hold: its downs were swallowed, so
+        // swallow this too.
+        if (IgnoringEdge(false)) return true;
         // Space up while latched: end hold and swallow (we ate the down).
         if (gHotkeyDown.exchange(false)) {
           EmitHotkeyEvent(1, NowSeconds());
@@ -618,6 +690,8 @@ bool ProcessHotkeyEvent(const KBDLLHOOKSTRUCT* kb) {
         }
         return false;
       }
+      // Ctrl released: a cancelled chord hold is over too.
+      if (!down && IsLeftOrRightControl(kb->vkCode)) gIgnoreUntilUp.store(false);
       // Ctrl released while latched → end hold + force Space KEYUP.
       if (!down && IsLeftOrRightControl(kb->vkCode) && gHotkeyDown.load()) {
         if ((GetAsyncKeyState(VK_LCONTROL) & 0x8000) == 0 &&
@@ -642,12 +716,14 @@ bool ProcessHotkeyEvent(const KBDLLHOOKSTRUCT* kb) {
           HandleEdge(true);
           return true;
         }
+        if (IgnoringEdge(false)) return true;
         if (gHotkeyDown.exchange(false)) {
           EmitHotkeyEvent(1, NowSeconds());
           return true;
         }
         return false;
       }
+      if (!down && IsLeftOrRightAlt(kb->vkCode)) gIgnoreUntilUp.store(false);
       if (!down && IsLeftOrRightAlt(kb->vkCode) && gHotkeyDown.load()) {
         if ((GetAsyncKeyState(VK_LMENU) & 0x8000) == 0 &&
             (GetAsyncKeyState(VK_RMENU) & 0x8000) == 0) {
@@ -739,6 +815,7 @@ void ReleaseCallback() {
 bool TearDownHook() {
   gListening.store(false);
   gHotkeyDown.store(false);
+  gIgnoreUntilUp.store(false);
   gCtrlHeld.store(false);
   gAltHeld.store(false);
   gLastDownAt = 0.0;
@@ -870,8 +947,14 @@ Napi::Value StartHotkeyListener(const Napi::CallbackInfo& info) {
   return Napi::Boolean::New(env, true);
 }
 
+bool KeyPhysicallyDown();
+
 Napi::Value ReleaseHotkeyLatch(const Napi::CallbackInfo& info) {
   const bool wasDown = gHotkeyDown.exchange(false);
+  if (wasDown && KeyPhysicallyDown()) {
+    gIgnoredAt.store(NowSeconds());
+    gIgnoreUntilUp.store(true);
+  }
   // Only a Space chord can leave a *swallowed* Space down in the input stream,
   // and only if we were actually latched. Injecting on the strength of
   // GetAsyncKeyState alone would synthesize a key the user is physically
@@ -886,7 +969,7 @@ Napi::Value ReleaseHotkeyLatch(const Napi::CallbackInfo& info) {
   return info.Env().Undefined();
 }
 
-Napi::Value HotkeyPhysicallyDown(const Napi::CallbackInfo& info) {
+bool KeyPhysicallyDown() {
   // Windows reconciliation: prefer async HID state for the active preset.
   bool down = gHotkeyDown.load();
   switch (gConfig.kind) {
@@ -915,7 +998,26 @@ Napi::Value HotkeyPhysicallyDown(const Napi::CallbackInfo& info) {
     default:
       break;
   }
-  return Napi::Boolean::New(info.Env(), down);
+  return down;
+}
+
+Napi::Value HotkeyPhysicallyDown(const Napi::CallbackInfo& info) {
+  return Napi::Boolean::New(info.Env(), KeyPhysicallyDown());
+}
+
+// Is the hook still installed and its thread still pumping? A hook thread
+// that died leaves the key dead with nothing reporting it. (Windows removing
+// a slow hook silently is not visible from here; the dedicated hook thread is
+// what keeps that from happening.)
+Napi::Value HotkeyListenerHealth(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  const bool threadAlive =
+      gHookThread != nullptr && WaitForSingleObject(gHookThread, 0) == WAIT_TIMEOUT;
+  Napi::Object result = Napi::Object::New(env);
+  result.Set("alive", Napi::Boolean::New(env, gListening.load() && gHookInstallOk.load() &&
+                                                  threadAlive));
+  result.Set("canUpgrade", Napi::Boolean::New(env, false));
+  return result;
 }
 
 Napi::Value StopHotkeyListener(const Napi::CallbackInfo& info) {
@@ -973,15 +1075,95 @@ Napi::Value PlatformInfo(const Napi::CallbackInfo& info) {
 
 }  // namespace
 
-static Napi::Object Init(Napi::Env env, Napi::Object exports) {
+static // A hidden message-only window to own the clipboard: with a NULL owner,
+// EmptyClipboard leaves no owner and SetClipboardData then fails.
+HWND ClipboardOwner() {
+  static HWND owner = nullptr;
+  if (owner == nullptr) {
+    owner = CreateWindowExW(0, L"STATIC", L"MurmurClipboard", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                            nullptr, nullptr, nullptr);
+  }
+  return owner;
+}
+
+bool SetClipboardDword(const wchar_t* format, DWORD value) {
+  const UINT id = RegisterClipboardFormatW(format);
+  if (id == 0) return false;
+  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+  if (memory == nullptr) return false;
+  void* locked = GlobalLock(memory);
+  if (locked == nullptr) {
+    GlobalFree(memory);
+    return false;
+  }
+  std::memcpy(locked, &value, sizeof(DWORD));
+  GlobalUnlock(memory);
+  if (SetClipboardData(id, memory) == nullptr) {
+    GlobalFree(memory);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Put `text` on the clipboard marked as excluded from clipboard history,
+ * cloud clipboard sync and clipboard monitors (audit #37) — the formats
+ * Windows documents for exactly this. Returns false when the write did not
+ * take; the caller then falls back to a plain write.
+ */
+Napi::Value WriteTransientText(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsString()) return Napi::Boolean::New(env, false);
+  const std::u16string text = info[0].As<Napi::String>().Utf16Value();
+
+  HWND owner = ClipboardOwner();
+  if (owner == nullptr) return Napi::Boolean::New(env, false);
+  // Another app may hold the clipboard for a moment; a short retry beats a
+  // fallback that would put the transcript into history after all.
+  bool opened = false;
+  for (int attempt = 0; attempt < 5 && !opened; ++attempt) {
+    opened = OpenClipboard(owner) != 0;
+    if (!opened) Sleep(10);
+  }
+  if (!opened) return Napi::Boolean::New(env, false);
+
+  bool ok = EmptyClipboard() != 0;
+  if (ok) {
+    const size_t bytes = (text.size() + 1) * sizeof(char16_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    void* locked = memory != nullptr ? GlobalLock(memory) : nullptr;
+    if (locked == nullptr) {
+      if (memory != nullptr) GlobalFree(memory);
+      ok = false;
+    } else {
+      std::memcpy(locked, text.c_str(), bytes);
+      GlobalUnlock(memory);
+      if (SetClipboardData(CF_UNICODETEXT, memory) == nullptr) {
+        GlobalFree(memory);
+        ok = false;
+      }
+    }
+  }
+  if (ok) {
+    SetClipboardDword(L"ExcludeClipboardContentFromMonitorProcessing", 0);
+    SetClipboardDword(L"CanIncludeInClipboardHistory", 0);
+    SetClipboardDword(L"CanUploadToCloudClipboard", 0);
+  }
+  CloseClipboard();
+  return Napi::Boolean::New(env, ok);
+}
+
+Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("isAvailable", Napi::Function::New(env, IsAvailable));
   exports.Set("platformInfo", Napi::Function::New(env, PlatformInfo));
   exports.Set("startHotkeyListener", Napi::Function::New(env, StartHotkeyListener));
   exports.Set("stopHotkeyListener", Napi::Function::New(env, StopHotkeyListener));
   exports.Set("releaseHotkeyLatch", Napi::Function::New(env, ReleaseHotkeyLatch));
   exports.Set("hotkeyPhysicallyDown", Napi::Function::New(env, HotkeyPhysicallyDown));
+  exports.Set("hotkeyListenerHealth", Napi::Function::New(env, HotkeyListenerHealth));
   exports.Set("sendPasteShortcut", Napi::Function::New(env, SendPasteShortcut));
   exports.Set("insertTextViaAccessibility", Napi::Function::New(env, InsertTextViaAccessibility));
+  exports.Set("writeTransientText", Napi::Function::New(env, WriteTransientText));
   exports.Set("isSecureInputActive", Napi::Function::New(env, IsSecureInputActive));
   exports.Set("isForegroundElevated", Napi::Function::New(env, IsForegroundElevated));
   exports.Set("getFrontmostApp", Napi::Function::New(env, GetFrontmostApp));

@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
-import { app, ipcMain, Menu, nativeTheme, Notification, powerMonitor } from 'electron'
+import { app, dialog, ipcMain, Menu, nativeTheme, Notification, powerMonitor } from 'electron'
 
 import {
   createMainIpc,
@@ -23,7 +23,7 @@ import { EngineCoordinator } from './engines/coordinator'
 import { registerIpcHandlers } from './ipc/register'
 import { AskService } from './ask/service'
 import { RetrievalRepository } from './store/retrieval'
-import { createLogger } from './logging'
+import { attachLogFile, createLogger, detachLogFile } from './logging'
 import { loadCatalog } from './models/catalog'
 import { ModelManager } from './models/manager'
 import { describeNative, native } from './native'
@@ -53,6 +53,9 @@ import { startAutoUpdates, stopAutoUpdates } from './updates'
 import { MeetingWatcher, listAudioProcessesVia } from './meeting/watcher'
 import { TranscribeQueue } from './engines/stt-queue'
 import { SettingsStore } from './store/settings-store'
+import { FailureLog } from './store/failures'
+import { JOURNAL_DIRECTORY, UtteranceJournal } from './store/journal'
+import { RESCUE_DIRECTORY, RescueStore } from './store/rescue'
 import { TrayController } from './tray'
 import { WindowManager } from './windows/manager'
 
@@ -100,7 +103,42 @@ if (isAgent) {
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
-  void bootstrap()
+  installGlobalErrorHandlers()
+  bootstrap().catch((error: unknown) => {
+    // A throw during boot used to leave a process with no windows, no tray and
+    // no hotkey, still holding the single-instance lock — so every relaunch
+    // just "focused" it and nothing happened. Say what broke and get out of
+    // the way of the next launch.
+    log.error('start-up failed:', error)
+    try {
+      dialog.showErrorBox(
+        'Murmur could not start',
+        `${error instanceof Error ? error.message : String(error)}\n\nQuit and open Murmur again. If this keeps happening, reinstalling it usually fixes it.`,
+      )
+    } catch {
+      /* no UI to report into either */
+    }
+    app.exit(1)
+  })
+}
+
+/**
+ * Last-resort handlers for the main process.
+ *
+ * Electron's default for an uncaught exception in main is a modal error box
+ * and a process in an unknown state; for an unhandled rejection it is nothing
+ * at all. Both are logged here and the app carries on: every subsystem that
+ * can fail recovers on its own (the supervisor, the engine restarts), and a
+ * dictation app that kills itself over a stray rejection in, say, the update
+ * check is worse than one that logs it.
+ */
+function installGlobalErrorHandlers(): void {
+  process.on('uncaughtException', (error) => {
+    log.error('uncaught exception:', error)
+  })
+  process.on('unhandledRejection', (reason) => {
+    log.error('unhandled rejection:', reason)
+  })
 }
 
 async function bootstrap(): Promise<void> {
@@ -116,6 +154,15 @@ async function bootstrap(): Promise<void> {
   app.on('second-instance', () => windows.showHub())
 
   await app.whenReady()
+
+  // Before anything else logs: a packaged build's stdout goes nowhere, so
+  // without this a field report arrives with no evidence (audit, Phase 4).
+  try {
+    const logPath = attachLogFile(app.getPath('logs'))
+    log.info(`Murmur ${app.getVersion()} on ${process.platform} ${process.arch}; log at ${logPath}`)
+  } catch (error) {
+    log.warn('could not open the log file:', error)
+  }
 
   // macOS ships as an LSUIElement (menu-bar) app: no Dock icon means no
   // default menu bar, and without an application menu an accessory app loses
@@ -158,6 +205,14 @@ async function bootstrap(): Promise<void> {
 
   const userDataPath = app.getPath('userData')
   const settings = SettingsStore.inUserData(userDataPath)
+  if (settings.recovery) {
+    log.warn(
+      `settings were partly unreadable; reset ${settings.recovery.dropped.join(', ')}` +
+        (settings.recovery.backupPath
+          ? ` (the old file is at ${settings.recovery.backupPath})`
+          : ''),
+    )
+  }
   // Heal hotkey config so native never throws at boot (custom without a code,
   // or a Mac-only preset on Windows). Schema still accepts those shapes.
   {
@@ -183,6 +238,11 @@ async function bootstrap(): Promise<void> {
   if (database.recoveredFrom) {
     log.warn(`history database was unusable; the old file is at ${database.recoveredFrom}`)
   }
+  if (database.unavailable) {
+    // Running on an in-memory database: dictation works, nothing is kept. The
+    // file on disk is left exactly as it was for the next launch to try again.
+    log.error(`history is not being saved this session: ${database.unavailable}`)
+  }
   /**
    * Vibe coding's editor read (PLAN §18.3).
    *
@@ -204,10 +264,23 @@ async function bootstrap(): Promise<void> {
   const meetingStore = new MeetingsRepository(database.db)
   const askStore = new AskRepository(database.db)
   const retrieval = new RetrievalRepository(database.db)
+  const rescue = new RescueStore({
+    db: database.db,
+    directory: join(userDataPath, RESCUE_DIRECTORY),
+  })
+  rescue.prune()
+  const failureLog = new FailureLog(database.db)
+  // Before any dictation can start: whatever a previous process was spooling
+  // when it died becomes a rescue the Hub offers back.
+  const journal = new UtteranceJournal({ directory: join(userDataPath, JOURNAL_DIRECTORY) })
+  journal.recover((item) => rescue.save(item))
 
   // Retention sweep at boot (PLAN §9). Cheap, and it means a user who lowers
   // the window sees it take effect without waiting for a background job.
-  applyHistoryRetention()
+  // Skipped when the settings file had to be recovered: a retention window
+  // read back wrong must not get to delete history before the user has seen
+  // the settings again.
+  if (!settings.recovery) applyHistoryRetention()
 
   // Before the Hub exists, so its very first frame is painted in the right
   // theme rather than corrected a moment later.
@@ -233,16 +306,57 @@ async function bootstrap(): Promise<void> {
   // The layout is read as a function, not a value: the Bar window is placed
   // again on every show and on every display change, and by then the user may
   // have moved it from the bottom-centre pill to a corner orb.
-  windows.start(() => ({
-    style: settings.get().barStyle,
-    corner: settings.get().barCorner,
-  }))
-  const injector = new TextInjector({ native })
+  windows.start(
+    () => ({
+      style: settings.get().barStyle,
+      corner: settings.get().barCorner,
+    }),
+    {
+      // The capture page is the microphone. A dictation in progress keeps what
+      // it captured (the orchestrator finishes or rescues it); the reloaded
+      // page gets the stream back for anything still holding it.
+      audioGone: () => {
+        audio.rendererGone()
+        orchestrator.reportAudioError('The microphone stopped unexpectedly.')
+      },
+      audioRecovered: () => audio.resync(),
+    },
+  )
+  const injector = new TextInjector({
+    native,
+    // The paste was sent but the field did not change (audit #36). The text
+    // is on the clipboard now; say so, unless a new dictation already began.
+    onPasteUnconfirmed: () => {
+      const state = machine.getState().state
+      if (state !== 'idle' && state !== 'inserted') return
+      const keys = process.platform === 'darwin' ? '⌘V' : 'Ctrl+V'
+      const message = `That may not have pasted. It’s on your clipboard — press ${keys}.`
+      failureLog.record({
+        ts: Date.now(),
+        stage: 'inserting',
+        code: 'insert-failed',
+        engine: null,
+        detail: 'paste left the field unchanged',
+      })
+      machine.fail('insert-failed', message)
+    },
+  })
 
   // The typed IPC surface is created here rather than inside
   // `registerIpcHandlers`, because subsystems built below need to *emit* on it
   // before any handler is registered.
-  const ipc = createMainIpc(ipcMain)
+  // Invalid inbound messages are dropped, not thrown (Phase 2); reported
+  // through the logger so they reach the log file, once per channel per 10 s.
+  const ipcLog = createLogger('ipc')
+  const ipcWarnedAt = new Map<string, number>()
+  const ipc = createMainIpc(ipcMain, {
+    onInvalidMessage: (error) => {
+      const now = Date.now()
+      if (now - (ipcWarnedAt.get(error.channel) ?? -Infinity) < 10_000) return
+      ipcWarnedAt.set(error.channel, now)
+      ipcLog.warn(`dropped an invalid message: ${error.message}`)
+    },
+  })
 
   // Ask (PLAN §2.2.9). Built here rather than in `registerIpcHandlers` because
   // it emits on `ask.event` from its own async loop, long after the handler
@@ -357,6 +471,15 @@ async function bootstrap(): Promise<void> {
     releaseHotkeyLatch: () => {
       hotkeys.releaseLatch()
     },
+    // The safety net under every failure after the user has spoken.
+    rescue: (item) => {
+      rescue.save(item)
+    },
+    recordFailure: (failure) => failureLog.record(failure),
+    journal,
+    onBusyPress: () => {
+      ipc.broadcast(windows.uiWebContents(), 'dictation.busy', {})
+    },
   })
 
   // -- meetings (PLAN §18.2) -----------------------------------------------
@@ -428,6 +551,9 @@ async function bootstrap(): Promise<void> {
       stopHandsFree: () => orchestrator.stopHandsFree(),
       isHandsFree: () => orchestrator.handsFree,
       isListening: () => orchestrator.phase === 'listening',
+      cancelChord: () => {
+        if (orchestrator.phase === 'listening' && !orchestrator.handsFree) orchestrator.cancel()
+      },
     },
   })
 
@@ -456,6 +582,8 @@ async function bootstrap(): Promise<void> {
     meetingsFolder,
     transcriber,
     ask,
+    rescue,
+    failures: failureLog,
     isDev,
     quit,
     barWarmedUp,
@@ -541,11 +669,18 @@ async function bootstrap(): Promise<void> {
   startAutoUpdates(() => settings.get().updates)
 
   // Sleeping mid-meeting must not look like nobody spoke for two hours: mark
-  // the break in the transcript and rebuild the tap on the way back. Nothing
-  // else in the app cares about power state, which is why this is the only
-  // powerMonitor use.
+  // the break in the transcript and rebuild the tap on the way back.
   powerMonitor.on('suspend', () => meetings.suspend())
-  powerMonitor.on('resume', () => meetings.resume())
+  powerMonitor.on('resume', () => {
+    meetings.resume()
+    // A sidecar can come back from sleep alive but wedged; it answered every
+    // check before sleep, so only a probe now tells. Restarted if silent.
+    for (const engine of [engines.stt(), engines.polish()]) {
+      void engine?.checkHealth?.('resume').catch((error: unknown) => {
+        log.warn('engine health check after wake failed:', error)
+      })
+    }
+  })
 
   // -- fan-out -------------------------------------------------------------
 
@@ -653,6 +788,14 @@ async function bootstrap(): Promise<void> {
   // day. Recomputed from the store rather than derived from the record here:
   // the counters are the source of truth, and reading them back is a couple of
   // indexed lookups.
+  rescue.onChanged(() => {
+    try {
+      ipc.broadcast(windows.uiWebContents(), 'rescue.changed', rescue.list())
+    } catch (error) {
+      log.error('could not broadcast the rescued dictations:', error)
+    }
+  })
+
   orchestrator.on('completed', () => {
     try {
       ipc.broadcast(windows.uiWebContents(), 'history.changed', dictations.stats())
@@ -835,6 +978,24 @@ async function bootstrap(): Promise<void> {
 
   // -- start ---------------------------------------------------------------
 
+  // Registered before the engines start, not after: loading a model can take
+  // a minute, and a quit during it used to take Electron's default path,
+  // leaving whisper-server or llama-server running with nothing to reap them
+  // on Windows.
+  let shuttingDown = false
+  app.on('before-quit', (event) => {
+    if (shuttingDown) return
+    shuttingDown = true
+    quitting = true
+
+    // Sidecars and the utility process need an async teardown, and Electron
+    // will not wait for one — so hold the quit, clean up, then quit again.
+    event.preventDefault()
+    void shutdown().finally(() => {
+      app.exit(0)
+    })
+  })
+
   applyBarVisibility(settings.get(), machine.getState())
   // The pill's start-up rehearsal (WindowManager.beginBarWarmup): a hidden
   // window cannot rasterise, so the rehearsal borrows a fully transparent one.
@@ -899,20 +1060,6 @@ async function bootstrap(): Promise<void> {
     // the session. Quitting goes through the tray menu or ⌘Q.
   })
 
-  let shuttingDown = false
-  app.on('before-quit', (event) => {
-    if (shuttingDown) return
-    shuttingDown = true
-    quitting = true
-
-    // Sidecars and the utility process need an async teardown, and Electron
-    // will not wait for one — so hold the quit, clean up, then quit again.
-    event.preventDefault()
-    void shutdown().finally(() => {
-      app.exit(0)
-    })
-  })
-
   async function shutdown(): Promise<void> {
     log.info('shutting down')
     tray.destroy()
@@ -941,6 +1088,7 @@ async function bootstrap(): Promise<void> {
     } catch (error) {
       log.warn('closing the database failed:', error)
     }
+    await detachLogFile()
   }
 }
 

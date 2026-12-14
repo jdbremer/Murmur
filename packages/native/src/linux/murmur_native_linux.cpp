@@ -601,6 +601,36 @@ Napi::Value InsertTextViaAccessibility(const Napi::CallbackInfo& info) {
 // Selection — X11 PRIMARY (command mode)
 // ---------------------------------------------------------------------------
 
+// The EWMH active window, or 0 when there is none or the WM does not say.
+Window ActiveWindow() {
+  const Atom activeAtom = XInternAtom(gDisplay, "_NET_ACTIVE_WINDOW", True);
+  if (activeAtom == None) return 0;
+  Atom actualType = None;
+  int actualFormat = 0;
+  unsigned long items = 0, bytesAfter = 0;
+  unsigned char* data = nullptr;
+  if (XGetWindowProperty(gDisplay, DefaultRootWindow(gDisplay), activeAtom, 0, 1, False,
+                         XA_WINDOW, &actualType, &actualFormat, &items, &bytesAfter,
+                         &data) != Success ||
+      data == nullptr) {
+    return 0;
+  }
+  const Window active = items > 0 ? *reinterpret_cast<Window*>(data) : 0;
+  XFree(data);
+  return active;
+}
+
+// X11 hands each client connection a block of resource ids; every window a
+// client creates shares the block's high bits. 0x1FFFFF is Xorg's (and
+// XWayland's) per-client mask at the default client limit. A server started
+// with more clients has a smaller mask, which makes this check more lenient,
+// never stricter: it can only fail open, back to the old behaviour.
+constexpr unsigned long kClientResourceMask = 0x1FFFFFUL;
+
+bool SameClient(Window a, Window b) {
+  return (a & ~kClientResourceMask) == (b & ~kClientResourceMask);
+}
+
 Napi::Value GetSelectedText(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   Napi::Object result = Napi::Object::New(env);
@@ -618,9 +648,15 @@ Napi::Value GetSelectedText(const Napi::CallbackInfo& info) {
   const Atom utf8 = XInternAtom(gDisplay, "UTF8_STRING", False);
   const Atom prop = XInternAtom(gDisplay, "MURMUR_SELECTION", False);
 
-  if (XGetSelectionOwner(gDisplay, primary) == None) {
-    // No owner means nothing is selected anywhere — ok with empty text, which
-    // the interface defines as "no selection" (not an error).
+  const Window owner = XGetSelectionOwner(gDisplay, primary);
+  // PRIMARY outlives the highlight: it stays owned after the user clicks
+  // away, and in another app entirely. Read as "the selection", it put
+  // command mode on text selected an hour ago somewhere else, and the
+  // dictation then rewrote it. Only a selection owned by the app in front
+  // counts; with no active window to compare against, there is none.
+  const Window active = ActiveWindow();
+  if (owner == None || active == 0 || !SameClient(owner, active)) {
+    // "No selection" — ok with empty text, as the interface defines it.
     result.Set("ok", Napi::Boolean::New(env, true));
     result.Set("text", Napi::String::New(env, ""));
     return result;
@@ -696,23 +732,8 @@ Napi::Value GetFrontmostApp(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (!HaveDisplay()) return env.Null();
 
-  const Atom activeAtom = XInternAtom(gDisplay, "_NET_ACTIVE_WINDOW", True);
-  if (activeAtom == None) return env.Null();  // window manager is not EWMH
-
-  Atom actualType = None;
-  int actualFormat = 0;
-  unsigned long items = 0, bytesAfter = 0;
-  unsigned char* data = nullptr;
-
-  if (XGetWindowProperty(gDisplay, DefaultRootWindow(gDisplay), activeAtom, 0, 1, False,
-                         XA_WINDOW, &actualType, &actualFormat, &items, &bytesAfter,
-                         &data) != Success ||
-      data == nullptr) {
-    return env.Null();
-  }
-
-  Window active = items > 0 ? *reinterpret_cast<Window*>(data) : 0;
-  XFree(data);
+  // 0 when the window manager is not EWMH, or nothing is active.
+  Window active = ActiveWindow();
   if (active == 0) return env.Null();
 
   // WM_CLASS lives on the client window; if the WM reported a frame we walk up

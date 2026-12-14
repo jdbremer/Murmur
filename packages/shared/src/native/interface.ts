@@ -14,7 +14,13 @@ import { createUnavailablePermissionsStatus } from '../domain/permissions'
 
 /** Which physical key produced the event, resolved from {@link HotkeyConfig}. */
 export interface HotkeyEvent {
-  type: 'down' | 'up' | 'doubleTap'
+  /**
+   * `chord` means another key went down while the hotkey was held — the user
+   * is typing a shortcut that uses the hotkey as a modifier (fn+Delete,
+   * right-⌘+C), not dictating. Sent at most once per press, and never says
+   * which key.
+   */
+  type: 'down' | 'up' | 'doubleTap' | 'chord'
   /** Monotonic milliseconds, for double-tap timing. */
   timestamp: number
   /**
@@ -100,6 +106,19 @@ export interface MurmurNative {
    * the bridge polls while a hold is live.
    */
   hotkeyPhysicallyDown(): boolean
+  /**
+   * Whether the listener can still hear the key (`alive`), and whether it
+   * would work better recreated (`canUpgrade`: a fn tap that fell back to
+   * listen-only before Accessibility was granted). Optional: platforms that
+   * cannot tell leave it out, and the bridge then never restarts on a timer.
+   */
+  hotkeyListenerHealth?(): { alive: boolean; canUpgrade: boolean }
+  /**
+   * Put text on the clipboard marked so clipboard managers and the OS
+   * clipboard history skip it — a dictation in transit is not something the
+   * user copied. `false` (or absent) means "use a plain write".
+   */
+  writeTransientText?(text: string): boolean
   /**
    * Fallback for apps that ignore synthetic keystrokes: write `text` straight
    * into the focused `AXUIElement`.

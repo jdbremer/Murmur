@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             name: macOS (arm64 + x64 DMG)
             script: pack:mac
           - os: windows-latest
@@ -87,6 +87,19 @@ jobs:
       - name: Install the X11 headers (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxtst-dev
+
+      # A tag that disagrees with package.json ships an app that reports the
+      # wrong version, and electron-updater compares exactly that number: the
+      # release either never offers itself or offers itself forever (audit #41).
+      - name: Check the tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match apps/desktop/package.json version $version"
+            exit 1
+          fi
 
       - name: Install
         run: npm ci
@@ -225,8 +238,17 @@ jobs:
           chmod 600 "$RUNNER_TEMP/AuthKey.p8"
           echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
 
+      # Without a certificate (a rehearsal, a fork) the mac build is signed
+      # ad hoc rather than not at all. The Electron fuses (electron-builder.yml)
+      # rewrite the binary, which voids its linker signature, and Apple Silicon
+      # SIGKILLs an app whose signature is invalid — so an unsigned rehearsal
+      # would produce an installer that cannot launch.
       - name: Build the installers
-        run: npm run ${{ matrix.script }} --workspace @murmur/desktop
+        shell: bash
+        run: |
+          extra=()
+          if [ "$RUNNER_OS" = macOS ] && [ -z "$CSC_LINK" ]; then extra=(-- -c.mac.identity=-); fi
+          npm run ${{ matrix.script }} --workspace @murmur/desktop "${extra[@]}"
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
@@ -274,16 +296,34 @@ jobs:
           done
           exit $failed
 
-      # Says plainly which kind of build this is, so a signed release is never
-      # assumed from a run that quietly produced an unsigned one.
-      - name: Report the signing state (macOS)
+      # Says plainly which kind of build this is, and on a tag refuses to go
+      # on without a Developer ID signature (audit #41). An unsigned update zip
+      # is not a lesser release: Squirrel.Mac rejects it, so every installed
+      # copy finds the update, downloads it, and fails to install it — and an
+      # unsigned app also loses its microphone and Accessibility grants. A
+      # workflow_dispatch rehearsal (or a fork with no secrets) still only warns.
+      - name: Check the signing state (macOS)
         if: runner.os == 'macOS'
+        shell: bash
         run: |
-          APP="apps/desktop/release/mac-arm64/Murmur.app"
-          [ -d "$APP" ] || APP="apps/desktop/release/mac/Murmur.app"
-          if [ -d "$APP" ]; then
+          strict=false
+          case "$GITHUB_REF" in refs/tags/*) strict=true ;; esac
+          failed=0
+          for slice in mac-arm64 mac; do
+            APP="apps/desktop/release/$slice/Murmur.app"
+            [ -d "$APP" ] || continue
             codesign -dv --verbose=2 "$APP" 2>&1 | grep -E "Authority|TeamIdentifier|flags" || true
-          fi
+            if codesign --verify --deep --strict "$APP" 2>/dev/null \
+              && codesign -dv "$APP" 2>&1 | grep -q "Authority=Developer ID Application"; then
+              echo "$slice: signed with a Developer ID"
+            elif [ "$strict" = true ]; then
+              echo "::error::$slice is not signed with a Developer ID — its update would fail to install for every user"
+              failed=1
+            else
+              echo "::warning::$slice is unsigned (rehearsal build)"
+            fi
+          done
+          exit $failed
 
       - name: Upload the installers
         if: always()
@@ -333,10 +373,20 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           # Deleting first makes a re-run idempotent: one draft, always, rather
-          # than a second one accumulating beside the first. `|| true` because
-          # the usual case is that no release exists yet. The tag itself is
-          # left alone — only the release object goes.
-          gh release delete "$TAG" --yes || true
+          # than a second one accumulating beside the first. Only ever a
+          # *draft* (audit #41): re-running the workflow for a tag whose release
+          # is already published used to delete it — notes, download counts,
+          # and the feed every installed copy updates from. The tag itself is
+          # left alone either way.
+          if ! draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            echo "no release for $TAG yet"
+            exit 0
+          fi
+          if [ "$draft" != "true" ]; then
+            echo "::error::$TAG is already published; refusing to replace it. Cut a new version instead."
+            exit 1
+          fi
+          gh release delete "$TAG" --yes
 
       - name: Create the draft release
         env:

@@ -28,6 +28,9 @@ import {
   shouldSkipPolish,
 } from '../engines/polish/prompt'
 import type { PolishEngine, PolishRequest, SttEngine } from '../engines/types'
+import type { FailureInput } from '../store/failures'
+import type { JournalEntry, JournalMeta } from '../store/journal'
+import type { RescueInput } from '../store/rescue'
 import { wordsRemovedByPolish } from '../store/stats'
 import { categoryForBundleId, isMessagingApp } from './app-category'
 import { applyFileTags } from './code-context'
@@ -39,6 +42,7 @@ import type { DictationStateMachine } from './state-machine'
 import { DictationLatency } from './latency'
 import { IncrementalTranscriber } from './incremental-transcriber'
 import { SpeculativePolisher } from './speculative-polisher'
+import { PolishRate, isColdPolish, polishBudgetMs } from './polish-budget'
 
 /**
  * The dictation loop (PLAN §3.2), and the thing PLAN §15.1 means by "the state
@@ -79,7 +83,8 @@ export interface OrchestratorDeps {
   stt(): SttEngine | null
   /** Resolves the polish engine, or `null` when polishing is off/unavailable. */
   polish(): PolishEngine | null
-  injector: Pick<TextInjector, 'precheck' | 'insert'>
+  injector: Pick<TextInjector, 'precheck' | 'insert'> &
+    Partial<Pick<TextInjector, 'keepOnClipboard'>>
   /** Starts/stops the hidden capture renderer. */
   audio: AudioController
   /** Current settings snapshot, read fresh at the start of each utterance. */
@@ -135,6 +140,28 @@ export interface OrchestratorDeps {
    * store cannot tell a snippet expansion from something the user said.
    */
   persist(record: Omit<DictationRecord, 'id'>, fixes: InsightsFixes): void
+  /**
+   * Note a failure for the Reliability panel (store/failures.ts): where it
+   * happened and why, never what was said. Must not throw.
+   */
+  recordFailure?(failure: FailureInput): void
+  /**
+   * The write-ahead journal (store/journal.ts): spools the audio to disk as
+   * it arrives, so a crash mid-dictation leaves something to rescue.
+   */
+  journal?: { open(meta: JournalMeta): JournalEntry }
+  /**
+   * Keep a dictation that failed after the user had spoken — its audio and
+   * whatever text existed — so the failure costs a retry, not the words
+   * (store/rescue.ts). Must not throw. Optional so tests can leave it out.
+   */
+  rescue?(item: RescueInput): void
+  /**
+   * A press arrived while the previous dictation was still being processed,
+   * so nothing is recording it. Used for feedback; the press itself is not
+   * queued yet.
+   */
+  onBusyPress?(): void
   /** High-rate mic level for the Bar's waveform. */
   onLevel?(level: number): void
   /**
@@ -230,6 +257,9 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   #runId = 0
   #incremental: IncrementalTranscriber | null = null
   readonly #speculation = new SpeculativePolisher()
+  /** This machine's measured decode speed, for scaling the polish budget. */
+  readonly #polishRate = new PolishRate()
+  #polishRateModel: string | null = null
   #releasePolish: (() => void) | null = null
   #prepareAbort: AbortController | null = null
   #preparedEngine: PolishEngine | null = null
@@ -256,7 +286,17 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     if (this.#phase !== 'idle') {
       // A second down while busy is a stuck key or a race. Ignore it rather
       // than tearing down an utterance the user is in the middle of.
-      this.#log.debug(`ignoring begin() while ${this.#phase}`)
+      //
+      // Past listening, though, it is usually neither: it is someone holding
+      // the key again to carry on while the last sentence is still being
+      // polished. Nothing records that press, so it must not be silent — a
+      // debug line was the only trace, and the whole second utterance vanished.
+      if (this.#phase !== 'listening') {
+        this.#log.info(`press while ${this.#phase}; not recording it`)
+        this.#deps.onBusyPress?.()
+      } else {
+        this.#log.debug(`ignoring begin() while ${this.#phase}`)
+      }
       return
     }
 
@@ -331,13 +371,20 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       // Read here, not at insert time, and cached for a few seconds inside the
       // reader: this is a synchronous accessibility round trip on the JS thread.
       code: this.#deps.codeContext?.(frontmost?.bundleId ?? null) ?? { terms: [], files: [] },
+      pcm: null,
+      text: null,
+      journal: null,
     }
+    this.#context.journal = this.#openJournal(this.#context)
 
     this.#buffer.clear()
     this.#silence = new SilenceTracker(AUDIO.sampleRate)
     // Prepend the warm pre-roll so the first syllables are not clipped.
     const preRoll = this.#preRoll.snapshot()
-    if (preRoll.length > 0) this.#buffer.push(preRoll)
+    if (preRoll.length > 0) {
+      this.#buffer.push(preRoll)
+      this.#context.journal?.append(preRoll)
+    }
     this.#preRoll.clear()
 
     this.#phase = 'listening'
@@ -351,6 +398,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         this.#transcribe(context, pcm, requestSignal, preceding),
       // ONNX decoders' cost grows with the audio, so they decode each segment once.
       windowMs: context.sttEngine.id === 'whisper-cpp' ? DICTATION_STREAM.windowMs : 0,
+      // whisper-server walks long audio in its own windows; the rest cannot.
+      ...(context.sttEngine.id === 'whisper-cpp' ? {} : { maxDecodeMs: 25_000 }),
       onSpeech: () => this.#speculation.cancel(),
       onPartial: (text) => {
         if (signal.aborted || this.#phase !== 'listening') return
@@ -371,6 +420,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
               onTiming: context.latency.observer('speculative'),
             },
             signal,
+            this.#polishBudget(engine, request.maxTokens),
           )
       },
     })
@@ -395,7 +445,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   end(options: { fromTap?: boolean } = {}): void {
     if (this.#phase !== 'listening') return
     if (this.#handsFree) return
-    void this.#finish({ quietNoSpeech: options.fromTap === true })
+    void this.#finish({ quietNoSpeech: options.fromTap === true, postRoll: true })
   }
 
   /** Latch hands-free mode (double-tap). */
@@ -428,7 +478,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   stopHandsFree(): void {
     if (!this.#handsFree) return
     this.#handsFree = false
-    if (this.#phase === 'listening') void this.#finish()
+    if (this.#phase === 'listening') void this.#finish({ postRoll: true })
   }
 
   /**
@@ -439,6 +489,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    */
   cancel(options: { emitError?: boolean; message?: string } = {}): void {
     const wasBusy = this.#phase !== 'idle'
+    if (wasBusy && this.#context) this.#rescueOnCancel(this.#context)
     this.#runId += 1
     this.#abort?.abort()
     this.#releaseWork()
@@ -446,7 +497,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#clearStage()
     this.#buffer.clear()
     this.#preRoll.clear()
-    this.#context = null
+    this.#dropContext()
     this.#handsFree = false
     this.#finishing = false
     this.#phase = 'idle'
@@ -484,6 +535,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     }
 
     const accepted = this.#buffer.push(frame)
+    if (accepted) this.#context?.journal?.append(frame)
     this.#context?.latency.frame()
     this.#silence.push(frame)
     if (accepted && !this.#finishing) this.#incremental?.push(frame)
@@ -504,9 +556,28 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     // automatic end is AUDIO.maxUtteranceMs, handled by the cap above.
   }
 
-  /** The capture renderer could not open the mic. */
+  /**
+   * The capture renderer could not open the mic, or lost it.
+   *
+   * Lost mid-utterance — AirPods dying, a USB mic unplugged — is not a reason
+   * to throw away what was already captured: the utterance finishes with the
+   * audio it has. And past listening the audio is already complete, so a mic
+   * error then (a meeting's lease seeing the unplug) has nothing to do with
+   * this dictation at all.
+   */
   reportAudioError(message: string): void {
     if (this.#phase === 'idle') return
+    if (this.#phase !== 'listening') {
+      this.#log.info(`mic error while ${this.#phase} ignored; the audio was complete: ${message}`)
+      return
+    }
+    if (this.#finishing) return
+    const capturedMs = (this.#buffer.sampleCount * 1000) / AUDIO.sampleRate
+    if (capturedMs >= AUDIO.minUtteranceMs) {
+      this.#log.warn(`mic lost mid-utterance (${message}); finishing with what was captured`)
+      void this.#finish()
+      return
+    }
     this.#fail('mic-unavailable', message)
   }
 
@@ -522,7 +593,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
   // -- the pipeline --------------------------------------------------------
 
-  async #finish(options: { quietNoSpeech?: boolean } = {}): Promise<void> {
+  async #finish(options: { quietNoSpeech?: boolean; postRoll?: boolean } = {}): Promise<void> {
     if (this.#finishing || this.#phase !== 'listening') return
     this.#finishing = true
 
@@ -537,6 +608,15 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
     context.latency.mark('capture', 'release')
     this.#clearStage()
+    // Still talking at the release: let the last word arrive.
+    if (
+      options.postRoll === true &&
+      this.#silence.sawSpeech &&
+      this.#silence.trailingSilenceMs < AUDIO.postRollMs
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, AUDIO.postRollMs))
+      if (this.#runId !== runId) return
+    }
     if (this.#deps.audio.finish) {
       try {
         await this.#deps.audio.finish()
@@ -549,6 +629,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     context.latency.endCapture()
 
     const pcm = this.#buffer.drain()
+    context.pcm = pcm
     const durationMs = Math.round((pcm.length * 1000) / AUDIO.sampleRate)
 
     // Guard 1: nothing was recorded at all.
@@ -578,17 +659,28 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#phase = 'transcribing'
     this.#deps.machine.startProcessing('transcribing', context.mode === 'command')
 
+    // The budget covers what is left to decode, not a flat 30 s: after a long
+    // hands-free take, or once a partial failed and the whole utterance must
+    // be decoded again, a fixed figure was a guaranteed timeout — and a
+    // timeout cost the user everything they had said.
+    const incremental = this.#incremental
+    const pendingSamples = incremental?.pendingSamples(pcm.length) ?? trimmed.pcm.length
+    const sttBudgetMs =
+      TIMEOUTS.sttMs + (pendingSamples / AUDIO.sampleRate) * TIMEOUTS.sttPerAudioSecondMs
+
     let transcript: Transcript
     try {
       transcript = await this.#withTimeout(
-        TIMEOUTS.sttMs,
+        sttBudgetMs,
         'transcribing',
-        this.#incremental?.finish(pcm) ?? this.#transcribe(context, trimmed.pcm, signal),
+        incremental?.finish(pcm) ?? this.#transcribe(context, trimmed.pcm, signal),
       )
     } catch (error) {
       // Superseded by a cancel: that path already reset the machine.
       if (this.#runId !== runId) return
-      this.#fail(
+      context.text = incremental?.text ?? null
+      this.#failKeeping(
+        context,
         error instanceof StageTimeoutError ? 'timeout' : 'stt-failed',
         describe(error, 'Transcription failed'),
       )
@@ -603,9 +695,12 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     const replaced = this.#deps.applyDictionary(transcript.text.trim())
     const rawText = replaced.text.trim()
     if (rawText.length === 0) {
-      this.#fail('no-speech', 'Didn’t catch that')
+      if (speechMs >= RESCUE_EMPTY_TRANSCRIPT_MS)
+        this.#failKeeping(context, 'no-speech', 'Didn’t catch that')
+      else this.#fail('no-speech', 'Didn’t catch that')
       return
     }
+    context.text = rawText
     this.#log.debug(`transcript ${redact(rawText)} in ${transcript.durationMs} ms`)
 
     // -- command mode: the speech is an instruction, not content -------------
@@ -642,10 +737,11 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         try {
           const request = this.#polishRequest(context, rawText)!
           const result = await this.#withTimeout(
-            TIMEOUTS.polishMs,
+            this.#polishBudget(polishEngine, request.maxTokens),
             'polishing',
             this.#finalPolish(context, polishEngine, request, signal),
           )
+          this.#polishRate.observe(result.metrics)
           polishMs = result.durationMs
           if (this.#runId !== runId) return
 
@@ -694,14 +790,63 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
     // Last, so it judges the text that actually lands — after a snippet may
     // have replaced the opening words entirely.
-    const cased = applySentenceCase(tagged.text, context.textBefore)
+    // Text with capitals of its own — a snippet, a dictionary spelling, a
+    // name in the code in view — is never lowercased (audit #34).
+    const cased = applySentenceCase(tagged.text, context.textBefore, {
+      keep: [
+        ...this.#deps
+          .snippets()
+          .filter((snippet) => snippet.enabled)
+          .map((snippet) => snippet.expansion),
+        ...this.#deps
+          .dictionary()
+          .filter((entry) => entry.enabled)
+          .map((entry) => entry.replacement ?? entry.term),
+        ...context.code.terms,
+      ],
+    })
 
     const finalText = stripTrailingPeriod(cased, {
       messaging: isMessagingApp(context.frontmostBundleId),
       formality: this.#deps.styleFor(context.category).formality,
     })
 
+    context.text = finalText
+    const record = (): Omit<DictationRecord, 'id'> => ({
+      ts: context.startedAt,
+      rawText,
+      polishedText,
+      appBundleId: context.frontmostBundleId,
+      appName: context.frontmostAppName,
+      appCategory: context.category,
+      durationMs,
+      sttModelId: context.sttModelId,
+      polishModelId,
+      timings: context.latency.timings(transcript.durationMs, polishMs),
+    })
+    const fixes: InsightsFixes = {
+      dictionaryFixes: replaced.replacements,
+      snippetExpansions: expansion.expansions,
+      wordsCleaned: wordsRemovedByPolish(rawText, polishedText),
+    }
+
     // -- insert ------------------------------------------------------------
+    // The frontmost app was read at hotkey-down and never again, so a ⌘-Tab
+    // during a two-second polish pasted the dictation into whatever was in
+    // front by then — a browser's address bar, a different chat. Pasting
+    // somewhere the user did not speak into is worse than not pasting.
+    const switched = this.#switchedApp(context)
+    if (switched !== null) {
+      this.#undelivered(
+        record(),
+        fixes,
+        finalText,
+        'insert-failed',
+        `You switched to ${switched} before it was ready, so it was not pasted there.`,
+      )
+      return
+    }
+
     this.#phase = 'inserting'
     this.#deps.machine.startInserting()
 
@@ -716,7 +861,10 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       )
     } catch (error) {
       if (this.#runId !== runId) return
-      this.#fail(
+      this.#undelivered(
+        record(),
+        fixes,
+        finalText,
         error instanceof StageTimeoutError ? 'timeout' : 'insert-failed',
         describe(error, 'Could not insert the text'),
       )
@@ -727,40 +875,24 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     if (!injection.ok) {
       const code: DictationErrorCode =
         injection.reason === 'secure-input' ? 'secure-input' : 'insert-failed'
-      this.#fail(code, injection.error ?? 'Could not insert the text')
+      this.#undelivered(
+        record(),
+        fixes,
+        finalText,
+        code,
+        injection.error ?? 'Could not insert the text',
+      )
       return
     }
     context.latency.mark('paste', 'completed')
 
     // -- persist -----------------------------------------------------------
-    const record: Omit<DictationRecord, 'id'> = {
-      ts: context.startedAt,
-      rawText,
-      polishedText,
-      appBundleId: context.frontmostBundleId,
-      appName: context.frontmostAppName,
-      appCategory: context.category,
-      durationMs,
-      sttModelId: context.sttModelId,
-      polishModelId,
-      timings: context.latency.timings(transcript.durationMs, polishMs),
-    }
-
-    try {
-      this.#deps.persist(record, {
-        dictionaryFixes: replaced.replacements,
-        snippetExpansions: expansion.expansions,
-        wordsCleaned: wordsRemovedByPolish(rawText, polishedText),
-      })
-    } catch (error) {
-      // A history write must never cost the user their insertion, which has
-      // already happened by this point.
-      this.#log.error('could not persist the history row:', error)
-    }
+    const saved = record()
+    this.#persist(saved, fixes)
 
     this.#releaseWork()
     this.#abort = null
-    this.#context = null
+    this.#dropContext()
     this.#phase = 'idle'
     this.#handsFree = false
     this.#finishing = false
@@ -768,7 +900,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       finalText.length,
       injection.method === 'accessibility' ? 'accessibility' : 'paste',
     )
-    this.emit('completed', { ...record, id: '' })
+    this.emit('completed', { ...saved, id: '' })
   }
 
   /**
@@ -820,8 +952,9 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       })
       const abort = this.#abort ?? new AbortController()
       this.#abort = abort
+      const maxTokens = maxCommandOutputTokens(selection)
       const result = await this.#withTimeout(
-        TIMEOUTS.polishMs,
+        this.#polishBudget(polishEngine, maxTokens),
         'polishing',
         this.#finalPolish(
           context,
@@ -830,11 +963,12 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
             systemPrompt: prompt.systemPrompt,
             examples: prompt.examples,
             userText: prompt.userText,
-            maxTokens: maxCommandOutputTokens(selection),
+            maxTokens,
           },
           abort.signal,
         ),
       )
+      this.#polishRate.observe(result.metrics)
       polishMs = result.durationMs
       if (this.#runId !== runId) return
 
@@ -861,6 +995,18 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     }
     if (this.#runId !== runId) return
 
+    // A selection in another app is not the one the instruction was about:
+    // replacing it would edit text the user never pointed at.
+    const switched = this.#switchedApp(context)
+    if (switched !== null) {
+      this.#failWithClipboard(
+        edited,
+        'insert-failed',
+        `You switched to ${switched}, so the selection was left alone.`,
+      )
+      return
+    }
+
     this.#phase = 'inserting'
     this.#deps.machine.startInserting()
 
@@ -874,7 +1020,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       )
     } catch (error) {
       if (this.#runId !== runId) return
-      this.#fail(
+      this.#failWithClipboard(
+        edited,
         error instanceof StageTimeoutError ? 'timeout' : 'insert-failed',
         describe(error, 'Could not replace the selection'),
       )
@@ -882,7 +1029,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     }
     if (this.#runId !== runId) return
     if (!injection.ok) {
-      this.#fail(
+      this.#failWithClipboard(
+        edited,
         injection.reason === 'secure-input' ? 'secure-input' : 'insert-failed',
         injection.error ?? 'Could not replace the selection',
       )
@@ -913,7 +1061,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
     this.#releaseWork()
     this.#abort = null
-    this.#context = null
+    this.#dropContext()
     this.#phase = 'idle'
     this.#handsFree = false
     this.#finishing = false
@@ -934,17 +1082,29 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   ): Promise<Transcript> {
     const observe = context.latency.observer('stt')
     observe('queued')
-    const run = async (): Promise<Transcript> => {
-      signal.throwIfAborted()
-      if (this.#deps.stt() !== context.sttEngine)
-        throw new Error('The speech model changed during dictation')
-      observe('started')
-      const result = await context.sttEngine.transcribe(pcm, {
+    const once = (): Promise<Transcript> =>
+      context.sttEngine.transcribe(pcm, {
         language: context.settings.language,
         vocabulary: [...this.#deps.dictionary().map((entry) => entry.term), ...context.code.terms],
         ...(preceding ? { context: preceding } : {}),
         signal,
       })
+    const run = async (): Promise<Transcript> => {
+      signal.throwIfAborted()
+      if (this.#deps.stt() !== context.sttEngine)
+        throw new Error('The speech model changed during dictation')
+      observe('started')
+      let result: Transcript
+      try {
+        result = await once()
+      } catch (error) {
+        // An engine that crashed under the request restarts itself, but the
+        // request is gone. Waiting for the restart and asking once more turns
+        // a crash into a delay; before, it was a lost dictation.
+        if (signal.aborted || !(await this.#awaitRestart(context.sttEngine, signal))) throw error
+        this.#log.warn('speech engine restarted during the request; trying once more')
+        result = await once()
+      }
       observe('completed')
       return result
     }
@@ -1012,6 +1172,25 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     )
   }
 
+  /**
+   * The polish budget for this request on this engine (audit #33): scaled to
+   * the output cap at the measured decode speed, plus a load allowance when
+   * the model is not resident. The rate belongs to one model; a switch
+   * starts over from the pessimistic default.
+   */
+  #polishBudget(engine: PolishEngine, maxTokens: number): number {
+    const status = engine.status()
+    if (status.modelId !== this.#polishRateModel) {
+      this.#polishRate.reset()
+      this.#polishRateModel = status.modelId
+    }
+    return polishBudgetMs({
+      maxTokens,
+      tokensPerSec: this.#polishRate.tokensPerSec,
+      cold: isColdPolish(status),
+    })
+  }
+
   async #finalPolish(
     context: UtteranceContext,
     engine: PolishEngine,
@@ -1041,11 +1220,6 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#incremental = null
   }
 
-  /**
-   * Race a stage against its timeout. On timeout the shared abort controller
-   * fires, so the engine's in-flight HTTP request is cancelled rather than left
-   * to finish into a void.
-   */
   /**
    * Polish a transcript that was already dictated (PLAN §2.2.1).
    *
@@ -1089,16 +1263,27 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       language: settings.language,
     })
 
+    // Its own controller. The shared one belongs to whatever dictation is in
+    // flight, and a repolish that timed out used to abort *that* — a History
+    // click killing a live dictation mid-sentence.
+    const abort = new AbortController()
+    const maxTokens = maxOutputTokens(rawText)
     const result = await this.#withTimeout(
-      TIMEOUTS.polishMs,
+      this.#polishBudget(engine, maxTokens),
       'polishing',
       engine.polish({
         systemPrompt: prompt.systemPrompt,
         examples: prompt.examples,
         userText: prompt.userText,
-        maxTokens: maxOutputTokens(rawText),
+        maxTokens,
+        signal: abort.signal,
       }),
+      abort,
     )
+    this.#polishRate.observe(result.metrics)
+    if (result.truncated) {
+      throw new Error('The polished text came back incomplete, so the original was kept.')
+    }
 
     const verdict = checkPolishOutput(rawText, result.text)
     if (!verdict.ok) {
@@ -1107,12 +1292,147 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     return result.text.trim()
   }
 
-  async #withTimeout<T>(ms: number, stage: string, work: Promise<T>): Promise<T> {
+  /**
+   * Finish a dictation that failed: transcribe its kept audio (or take its
+   * kept text), polish it if the user polishes, and save it as an ordinary
+   * history row. Returns the text, for the caller to put on the clipboard —
+   * nothing is pasted, because the place the user spoke into is long gone.
+   *
+   * Runs outside the live pipeline with its own controller, through the same
+   * STT queue (at interactive priority: the user is waiting on it), so a
+   * dictation started meanwhile is neither blocked nor aborted by it.
+   */
+  async recover(item: {
+    ts: number
+    pcm: Float32Array | null
+    text: string | null
+    appBundleId: string | null
+    appName: string | null
+    appCategory: AppCategory
+  }): Promise<{ text: string; record: Omit<DictationRecord, 'id'> }> {
+    const settings = this.#deps.settings()
+    const started = this.#deps.monotonicNow?.() ?? performance.now()
+    let raw = item.text?.trim() ?? ''
+    let sttModelId = settings.sttModelId ?? 'unknown'
+    let durationMs = 0
+
+    if (item.pcm && item.pcm.length > 0) {
+      const engine = this.#deps.stt()
+      if (!engine) throw new Error('No speech-to-text model is ready. Pick one in the Hub.')
+      const status = engine.status()
+      if (status.state !== 'ready') {
+        throw new Error(status.detail || 'The speech-to-text engine is not ready.')
+      }
+      sttModelId = settings.sttModelId ?? status.modelId ?? 'unknown'
+      durationMs = Math.round((item.pcm.length * 1000) / AUDIO.sampleRate)
+
+      const abort = new AbortController()
+      const signal = abort.signal
+      const vocabulary = this.#deps.dictionary().map((entry) => entry.term)
+      const run = (pcm: Float32Array, requestSignal: AbortSignal, preceding: string) => {
+        const work = async (): Promise<Transcript> => {
+          requestSignal.throwIfAborted()
+          return engine.transcribe(pcm, {
+            language: settings.language,
+            vocabulary,
+            ...(preceding ? { context: preceding } : {}),
+            signal: requestSignal,
+          })
+        }
+        return this.#deps.runStt ? this.#deps.runStt(work, requestSignal) : work()
+      }
+      // Nothing was decoded while "listening", so `finish` takes the
+      // whole-utterance path — chunked for engines that cannot take it whole.
+      const transcriber = new IncrementalTranscriber({
+        buffer: new UtteranceBuffer(),
+        signal,
+        transcribe: run,
+        windowMs: 0,
+        ...(engine.id === 'whisper-cpp' ? {} : { maxDecodeMs: 25_000 }),
+        onSpeech: () => {},
+        onPartial: () => {},
+      })
+      const budget = TIMEOUTS.sttMs + (durationMs / 1000) * TIMEOUTS.sttPerAudioSecondMs
+      const transcript = await this.#withTimeout(
+        budget,
+        'transcribing',
+        transcriber.finish(item.pcm),
+        abort,
+      )
+      // A fresh decode beats a partial one; but if the audio now yields
+      // nothing, what was recognised before the failure is still the words.
+      raw = transcript.text.trim() || raw
+    }
+
+    const replaced = this.#deps.applyDictionary(raw)
+    raw = replaced.text.trim()
+    if (raw.length === 0) throw new Error('No speech was found in that recording.')
+    const sttMs = (this.#deps.monotonicNow?.() ?? performance.now()) - started
+
+    let polishedText: string | null = null
+    let polishModelId: string | null = null
+    let polishMs = 0
+    if (settings.polishingLevel !== 'off' && !shouldSkipPolish(raw, settings.polishingLevel)) {
+      const polishStarted = this.#deps.monotonicNow?.() ?? performance.now()
+      try {
+        polishedText = await this.repolish(raw, item.appCategory)
+        polishModelId = settings.polishModelId ?? this.#deps.polish()?.status().modelId ?? null
+      } catch (error) {
+        // The words matter more than the tidying: keep them raw, as a live
+        // dictation does when polishing fails.
+        this.#log.warn('could not polish a recovered dictation:', error)
+      }
+      polishMs = (this.#deps.monotonicNow?.() ?? performance.now()) - polishStarted
+    }
+
+    const record: Omit<DictationRecord, 'id'> = {
+      ts: item.ts,
+      rawText: raw,
+      polishedText,
+      appBundleId: item.appBundleId,
+      appName: item.appName,
+      appCategory: item.appCategory,
+      durationMs,
+      sttModelId,
+      polishModelId,
+      timings: { sttMs, polishMs, totalMs: sttMs + polishMs },
+    }
+    this.#persist(record, {
+      dictionaryFixes: replaced.replacements,
+      snippetExpansions: 0,
+      wordsCleaned: wordsRemovedByPolish(raw, polishedText),
+    })
+    return { text: polishedText ?? raw, record }
+  }
+
+  /**
+   * Race a stage against its timeout, aborting `abort` when it fires — by
+   * default the current dictation's controller, so the engine's in-flight
+   * request is cancelled rather than left to finish into a void. Work that is
+   * not the live dictation's passes its own.
+   */
+  async #withTimeout<T>(
+    ms: number,
+    stage: string,
+    work: Promise<T>,
+    abort: AbortController | null = this.#abort,
+  ): Promise<T> {
     let timer: NodeJS.Timeout | undefined
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        this.#abort?.abort()
-        reject(new StageTimeoutError(stage, ms))
+        abort?.abort()
+        reject(new StageTimeoutError(stage, Math.round(ms)))
+        // A stage that timed out may have left its engine hung, or busy with
+        // work nobody is waiting for; let the engine decide whether to restart.
+        const engine =
+          stage === 'transcribing'
+            ? this.#deps.stt()
+            : stage === 'polishing'
+              ? this.#deps.polish()
+              : null
+        void engine?.checkHealth?.('timeout').catch((error: unknown) => {
+          this.#log.warn(`health check after a ${stage} timeout failed:`, error)
+        })
       }, ms)
       timer.unref?.()
     })
@@ -1127,7 +1447,11 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   /** Watchdog for the listening phase, which has no promise to race. */
   #armStage(ms: number, stage: string): void {
     this.#clearStage()
+    // The timer belongs to the run that armed it: a late fire after that run
+    // ended must not finish or fail whichever dictation came next.
+    const armedFor = this.#context
     this.#stageTimer = setTimeout(() => {
+      if (this.#context !== armedFor) return
       this.#log.warn(`${stage} exceeded ${ms} ms; finalising`)
       if (this.#phase === 'listening') void this.#finish()
       else this.#fail('timeout', 'That took too long — try again')
@@ -1179,7 +1503,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#abort = null
     this.#clearStage()
     this.#buffer.clear()
-    this.#context = null
+    this.#dropContext()
     this.#handsFree = false
     this.#finishing = false
     this.#phase = 'idle'
@@ -1193,10 +1517,187 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     }
   }
 
+  #openJournal(context: UtteranceContext): JournalEntry | null {
+    try {
+      return (
+        this.#deps.journal?.open({
+          ts: context.startedAt,
+          appBundleId: context.frontmostBundleId,
+          appName: context.frontmostAppName,
+          appCategory: context.category,
+          sttModelId: context.sttModelId,
+        }) ?? null
+      )
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Every handled end of a dictation comes through here: landed, rescued,
+   * cancelled, heard nothing. The journal's spool goes with the context —
+   * only a process that died mid-dictation leaves one behind.
+   */
+  #dropContext(): void {
+    try {
+      this.#context?.journal?.discard()
+    } catch {
+      /* the journal must never be the failure */
+    }
+    this.#context = null
+  }
+
   #fail(code: DictationErrorCode, message: string): void {
     this.#log.warn(`failed: ${code} — ${message}`)
+    const stage = this.#phase
+    const engine =
+      stage === 'polishing'
+        ? (this.#deps.polish()?.id ?? null)
+        : (this.#context?.sttEngine.id ?? this.#deps.stt()?.id ?? null)
+    try {
+      this.#deps.recordFailure?.({ ts: Date.now(), stage, code, engine, detail: message })
+    } catch {
+      /* the failure log must never be the second failure */
+    }
     this.#teardown()
     this.#deps.machine.fail(code, message)
+  }
+
+  // -- keeping the user's words when something fails ------------------------
+
+  /**
+   * Fail, but keep the utterance's audio and any text first. Every failure
+   * after the user has spoken should come through here rather than `#fail`:
+   * the buffer is cleared on the way out, and this is the last moment the
+   * words exist.
+   */
+  #failKeeping(context: UtteranceContext, code: DictationErrorCode, message: string): void {
+    const kept = this.#rescue(context, context.pcm, code, message)
+    this.#fail(
+      code,
+      kept ? `${message} Your recording is saved — open History to transcribe it again.` : message,
+    )
+  }
+
+  /**
+   * The text is ready but could not be delivered where the user was typing.
+   * It is still theirs: saved to history like any other dictation, and left
+   * on the clipboard so one keystroke puts it where they want it.
+   */
+  #undelivered(
+    record: Omit<DictationRecord, 'id'>,
+    fixes: InsightsFixes,
+    text: string,
+    code: DictationErrorCode,
+    message: string,
+  ): void {
+    this.#persist(record, fixes)
+    this.#failWithClipboard(text, code, message)
+  }
+
+  #failWithClipboard(text: string, code: DictationErrorCode, message: string): void {
+    let copied = false
+    try {
+      copied = this.#deps.injector.keepOnClipboard?.(text) ?? false
+    } catch (error) {
+      this.#log.warn('could not leave the text on the clipboard:', error)
+    }
+    this.#fail(code, copied ? `${message} It’s on your clipboard — press ${PASTE_KEYS}.` : message)
+  }
+
+  #persist(record: Omit<DictationRecord, 'id'>, fixes: InsightsFixes): void {
+    try {
+      this.#deps.persist(record, fixes)
+    } catch (error) {
+      // A history write must never cost the user their insertion.
+      this.#log.error('could not persist the history row:', error)
+    }
+  }
+
+  /**
+   * What a cancel keeps. A short take discarded with Esc is let go — that is
+   * what Esc is for. A long one is kept, because one reflexive Esc used to
+   * throw away minutes of hands-free speech; and anything already past
+   * listening (a quit or pause mid-pipeline) was never the user's choice.
+   */
+  #rescueOnCancel(context: UtteranceContext): void {
+    if (this.#phase === 'listening') {
+      const samples = this.#buffer.sampleCount
+      if ((samples * 1000) / AUDIO.sampleRate < RESCUE_ON_CANCEL_MS) return
+      this.#rescue(
+        context,
+        this.#buffer.snapshot(0, samples),
+        'cancelled',
+        'Discarded before it finished.',
+      )
+      return
+    }
+    this.#rescue(context, context.pcm, 'cancelled', 'Stopped before it was pasted.')
+  }
+
+  #rescue(
+    context: UtteranceContext,
+    pcm: Float32Array | null,
+    reason: DictationErrorCode,
+    message: string,
+  ): boolean {
+    if (!this.#deps.rescue) return false
+    if (!pcm && !context.text) return false
+    try {
+      this.#deps.rescue({
+        ts: context.startedAt,
+        reason,
+        message,
+        text: context.text,
+        pcm,
+        appBundleId: context.frontmostBundleId,
+        appName: context.frontmostAppName,
+        appCategory: context.category,
+        sttModelId: context.sttModelId,
+      })
+      return true
+    } catch (error) {
+      this.#log.error('could not keep the failed dictation:', error)
+      return false
+    }
+  }
+
+  /**
+   * The name of the app now in front, when it is not the one the user was
+   * speaking into; `null` when it is the same, or either side is unknown —
+   * an unknown is not evidence of a switch, and refusing on it would refuse
+   * every paste on platforms that cannot read the frontmost app.
+   */
+  #switchedApp(context: UtteranceContext): string | null {
+    if (!context.frontmostBundleId) return null
+    let now: { bundleId: string; name: string } | null
+    try {
+      now = this.#deps.frontmostApp()
+    } catch {
+      return null
+    }
+    if (!now?.bundleId || now.bundleId === context.frontmostBundleId) return null
+    return now.name || 'another app'
+  }
+
+  /**
+   * After a failed request: wait for an engine that is restarting to be ready
+   * again. True only when it went away and came back — an engine that is
+   * still `ready` failed for some other reason, and asking again would just
+   * repeat it.
+   */
+  async #awaitRestart(engine: SttEngine, signal: AbortSignal): Promise<boolean> {
+    const first = engine.status().state
+    if (first === 'ready' || first === 'unavailable' || first === 'error') return false
+    const deadline = Date.now() + TIMEOUTS.sttRestartWaitMs
+    while (Date.now() < deadline) {
+      if (signal.aborted) return false
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      const state = engine.status().state
+      if (state === 'ready') return true
+      if (state === 'unavailable' || state === 'error') return false
+    }
+    return false
   }
 }
 
@@ -1221,7 +1722,29 @@ interface UtteranceContext {
    * is ready the user may have switched files.
    */
   code: { terms: readonly string[]; files: readonly string[] }
+  /** The utterance's audio, once released. Kept so a failure can rescue it. */
+  pcm: Float32Array | null
+  /** This dictation's write-ahead spool, or null when journaling is off or failed. */
+  journal: JournalEntry | null
+  /** The best text so far: raw after STT, final once it is ready to insert. */
+  text: string | null
 }
+
+/**
+ * Below this, a listening session discarded with Esc is let go: it is far more
+ * often a false start than a take the user would want back. Above it, the
+ * audio is kept as a rescue, because one reflexive Esc used to discard up to
+ * five minutes of hands-free speech.
+ */
+const RESCUE_ON_CANCEL_MS = 10_000
+
+/**
+ * An STT result with no words for at least this much speech is kept, audio and
+ * all: it is likelier a quiet speaker or a struggling engine than nothing said.
+ */
+const RESCUE_EMPTY_TRANSCRIPT_MS = 3_000
+
+const PASTE_KEYS = process.platform === 'darwin' ? '⌘V' : 'Ctrl+V'
 
 export class StageTimeoutError extends Error {
   override readonly name = 'StageTimeoutError'

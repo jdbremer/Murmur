@@ -25,6 +25,7 @@ import {
 } from '../types'
 import { averageLogProb, transcriptFromResponse, type TranscriptionResponse } from './transcript'
 import { encodeWav } from './wav'
+import { inferenceThreads } from '../threads'
 
 /**
  * The Whisper family, served by a bundled `whisper.cpp` HTTP server
@@ -59,7 +60,7 @@ export interface WhisperEngineOptions {
   resourcesPath: string
   /** `app.getAppPath()` — used to find the dev `.sidecars/bin`. */
   appPath: string
-  /** Threads for the server; defaults to a conservative 4. */
+  /** Threads for the server; defaults to half the logical CPUs (see `inferenceThreads`). */
   threads?: number
   log?: Logger
 }
@@ -146,7 +147,7 @@ export class WhisperCppEngine implements SttEngine {
           '--model',
           join(model.directory, modelFile),
           '--threads',
-          String(this.#options.threads ?? 4),
+          String(this.#options.threads ?? inferenceThreads()),
         ]
         // The Windows prebuild the in-app installer fetches is the CPU-only
         // asset, and asking it for GPU work fails at startup. Anyone who put a
@@ -159,11 +160,20 @@ export class WhisperCppEngine implements SttEngine {
       },
     }
 
-    this.#sidecar = new SidecarProcess(
+    // Events from a sidecar that has since been replaced are ignored. A model
+    // switch stops the old one asynchronously, and its late `failed` used to
+    // land on the new engine's status as a crash-loop, refusing every
+    // dictation until the model was picked again.
+    const sidecar: SidecarProcess = new SidecarProcess(
       spec,
-      { onStateChange: (info) => this.#onSidecar(info) },
+      {
+        onStateChange: (info) => {
+          if (this.#sidecar === sidecar) this.#onSidecar(info)
+        },
+      },
       this.#log,
     )
+    this.#sidecar = sidecar
 
     try {
       await this.#sidecar.start()
@@ -212,6 +222,19 @@ export class WhisperCppEngine implements SttEngine {
     this.#log.debug(`transcribed in ${durationMs} ms →`, redact(text))
 
     return { text, avgLogProb: averageLogProb(payload), durationMs }
+  }
+
+  async checkHealth(reason: 'timeout' | 'resume'): Promise<void> {
+    const sidecar = this.#sidecar
+    if (!sidecar) return
+    // After a timeout the server is still decoding the request nobody wants,
+    // and it decodes one at a time: restart rather than probe, because the
+    // health page answers fine while the decoder is busy.
+    if (reason === 'timeout') {
+      sidecar.recycle('a transcription timed out')
+      return
+    }
+    if (!(await sidecar.probe())) sidecar.recycle('not answering after the machine woke')
   }
 
   async unload(): Promise<void> {
@@ -301,6 +324,9 @@ export function inferenceForm(
   )
   form.append('response_format', 'verbose_json')
   form.append('temperature', '0')
+  // Keep whisper from emitting non-speech tokens ("[Music]", "(laughs)", "♪")
+  // for room tone and breaths — the raw material of an invented tail.
+  form.append('suppress_nst', 'true')
   if (options.language && options.language !== 'auto') form.append('language', options.language)
   const prompt = segmentPrompt(options.vocabulary, options.context)
   if (prompt) form.append('prompt', prompt)

@@ -190,6 +190,24 @@ export class CaptureController implements AudioController {
     }
   }
 
+  /**
+   * The capture page died. Whatever flush was waiting on it never will be
+   * answered; complete it now rather than after its timeout, so the
+   * orchestrator finishes with the audio it already has.
+   */
+  rendererGone(): void {
+    this.#flush?.complete()
+  }
+
+  /**
+   * The capture page was reloaded and knows nothing. Put back the stream the
+   * current holders need — a meeting an hour in must not go silent because
+   * the page under it was replaced.
+   */
+  resync(): void {
+    if (this.streaming) this.#send('start', this.#deviceId)
+  }
+
   dispose(): void {
     this.#generation++
     this.#flush?.complete()

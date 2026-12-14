@@ -75,6 +75,13 @@ export interface SttEngine {
   onStatusChange(listener: StatusListener): () => void
   /** Release every OS resource. Called once, on app quit. */
   dispose(): Promise<void>
+  /**
+   * Called when a request to this engine has just timed out (`'timeout'`), or
+   * when the machine wakes from sleep (`'resume'`). Restart the engine if it
+   * is hung. Optional: an engine on the other side of an HTTP endpoint the
+   * user runs has nothing here to restart.
+   */
+  checkHealth?(reason: 'timeout' | 'resume'): Promise<void>
 }
 
 export interface PolishRequest {
@@ -109,6 +116,13 @@ export interface PolishEngine {
   prepare?(request: PolishRequest): Promise<void>
   /** Prevent idle unloading while the user is recording. Release is idempotent. */
   hold?(): () => void
+  /**
+   * Called when a request to this engine has just timed out (`'timeout'`), or
+   * when the machine wakes from sleep (`'resume'`). Restart the engine if it
+   * is hung. Optional: an engine on the other side of an HTTP endpoint the
+   * user runs has nothing here to restart.
+   */
+  checkHealth?(reason: 'timeout' | 'resume'): Promise<void>
   /**
    * Multi-turn streaming chat over the same endpoint, for Ask (PLAN §2.2.9).
    *

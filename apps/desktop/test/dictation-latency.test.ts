@@ -99,6 +99,9 @@ describe('early preparation and reuse', () => {
       feed(o, speechLike(1000))
       o.end()
       expect(h.stt.transcribeCalls).toHaveLength(0)
+      // Speech ran right up to the release, so the post-roll holds the flush
+      // back for AUDIO.postRollMs first; the frame below arrives during the flush.
+      await vi.waitFor(() => expect(flush).toBeTypeOf('function'))
       o.pushFrame(speechLike(80))
       flush()
       await vi.waitFor(() => expect(h.persisted).toHaveLength(1))

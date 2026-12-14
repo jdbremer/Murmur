@@ -110,12 +110,17 @@ export class UtteranceBuffer {
  * the device managed to fill.
  */
 export class PreRollBuffer {
-  readonly #frames: Float32Array[] = []
+  readonly #frames: { pcm: Float32Array; at: number }[] = []
   readonly maxSamples: number
+  readonly #now: () => number
   #sampleCount = 0
 
-  constructor(maxSamples: number = Math.ceil((AUDIO.preRollMs / 1000) * AUDIO.sampleRate)) {
+  constructor(
+    maxSamples: number = Math.ceil((AUDIO.preRollMs / 1000) * AUDIO.sampleRate),
+    now: () => number = Date.now,
+  ) {
     this.maxSamples = maxSamples
+    this.#now = now
   }
 
   get sampleCount(): number {
@@ -124,29 +129,37 @@ export class PreRollBuffer {
 
   push(frame: Float32Array): void {
     if (this.maxSamples <= 0) return
-    this.#frames.push(frame)
+    this.#frames.push({ pcm: frame, at: this.#now() })
     this.#sampleCount += frame.length
     while (this.#sampleCount > this.maxSamples && this.#frames.length > 0) {
       const oldest = this.#frames[0]
       if (!oldest) break
       const excess = this.#sampleCount - this.maxSamples
-      if (oldest.length <= excess) {
+      if (oldest.pcm.length <= excess) {
         this.#frames.shift()
-        this.#sampleCount -= oldest.length
+        this.#sampleCount -= oldest.pcm.length
       } else {
-        this.#frames[0] = oldest.subarray(excess)
+        this.#frames[0] = { pcm: oldest.pcm.subarray(excess), at: oldest.at }
         this.#sampleCount -= excess
       }
     }
   }
 
-  /** Copy the retained window out; the buffer keeps rolling. */
-  snapshot(): Float32Array {
-    const out = new Float32Array(this.#sampleCount)
+  /**
+   * Copy the retained window out; the buffer keeps rolling.
+   *
+   * Only frames that arrived within `maxAgeMs`. The ring stops being fed when
+   * the stream closes, so without this its last 300 ms — the end of a meeting,
+   * hours ago — were glued onto the front of the next dictation.
+   */
+  snapshot(maxAgeMs: number = AUDIO.preRollMaxAgeMs): Float32Array {
+    const cutoff = this.#now() - maxAgeMs
+    const fresh = this.#frames.filter((frame) => frame.at >= cutoff)
+    const out = new Float32Array(fresh.reduce((sum, frame) => sum + frame.pcm.length, 0))
     let offset = 0
-    for (const frame of this.#frames) {
-      out.set(frame, offset)
-      offset += frame.length
+    for (const frame of fresh) {
+      out.set(frame.pcm, offset)
+      offset += frame.pcm.length
     }
     return out
   }

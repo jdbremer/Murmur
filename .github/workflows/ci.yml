@@ -1,7 +1,7 @@
 # CI (PLAN §11, §15.4; HANDOFF #6).
 #
 # One macOS job runs the same gate a developer runs locally — install,
-# native module, typecheck, lint, format, tests, build — because macos-14 is
+# native module, typecheck, lint, format, tests, build — because macos-15 is
 # an arm64 machine and `npm run native:build` there is the check that would
 # have caught the ARC compile bug the hard way.
 #
@@ -29,7 +29,7 @@ jobs:
   gate:
     name: typecheck · lint · test · build (macOS arm64)
     if: github.event_name != 'schedule'
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -124,7 +124,7 @@ jobs:
 
   sidecars:
     name: sidecar binaries (on demand + weekly)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     steps:

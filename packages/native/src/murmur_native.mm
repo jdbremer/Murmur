@@ -107,6 +107,20 @@ Napi::ThreadSafeFunction gCallback;
 std::atomic<bool> gListening{false};
 // True between hotkey-down and hotkey-up.
 std::atomic<bool> gHotkeyDown{false};
+// Set when the latch is released while the key is still physically held (an
+// Esc, or a failure, mid-hold). Edges are then ignored until the key comes up,
+// so a custom key's auto-repeat cannot start a fresh recording the instant the
+// last one was cancelled.
+std::atomic<bool> gIgnoreUntilUp{false};
+// The fn tap fell back to listen-only because a suppressing tap was refused
+// (no Accessibility yet). It works, but cannot silence the globe key's own
+// actions; once Accessibility is granted it is worth recreating.
+std::atomic<bool> gTapDegraded{false};
+std::atomic<double> gIgnoredAt{0.0};
+// Longer than any keyboard's initial auto-repeat delay. A "down" this long
+// after the last ignored one is a new press whose up the tap never saw, not
+// a repeat, and is let through.
+constexpr double kIgnoreRepeatGapSeconds = 1.2;
 HotkeyConfig gConfig;
 double gLastDownAt = 0.0;
 // When the current press began, so the up edge can classify it as tap or hold.
@@ -133,7 +147,8 @@ void EmitHotkeyEvent(int type, double timestamp) {
   napi_status status = gCallback.NonBlockingCall(
       payload, [](Napi::Env env, Napi::Function callback, HotkeyEventPayload* data) {
         Napi::Object event = Napi::Object::New(env);
-        const char* name = data->type == 0 ? "down" : (data->type == 1 ? "up" : "doubleTap");
+        static const char* const kNames[] = {"down", "up", "doubleTap", "chord"};
+        const char* name = data->type >= 0 && data->type <= 3 ? kNames[data->type] : "down";
         event.Set("type", Napi::String::New(env, name));
         event.Set("timestamp", Napi::Number::New(env, data->timestamp * 1000.0));
         delete data;
@@ -168,15 +183,21 @@ bool MatchesKeyCode(CGEventRef event) {
   return false;
 }
 
+// Device-dependent modifier bits (IOKit's NX_DEVICER*KEYMASK). The generic
+// Command/Alternate masks stay set while *either* side is held, so releasing
+// right ⌘ with left ⌘ still down read as "still held" and the up was lost.
+constexpr CGEventFlags kDeviceRightCmdMask = 0x00000010;
+constexpr CGEventFlags kDeviceRightAltMask = 0x00000040;
+
 // True when the modifier the config names is held, per `flags`.
 bool ModifierHeld(CGEventFlags flags) {
   switch (gConfig.kind) {
     case HotkeyKind::Fn:
       return FnIsDown(flags);
     case HotkeyKind::RightCmd:
-      return (flags & kCGEventFlagMaskCommand) != 0;
+      return (flags & kDeviceRightCmdMask) != 0;
     case HotkeyKind::RightOpt:
-      return (flags & kCGEventFlagMaskAlternate) != 0;
+      return (flags & kDeviceRightAltMask) != 0;
     case HotkeyKind::Custom:
       return false;
   }
@@ -185,6 +206,18 @@ bool ModifierHeld(CGEventFlags flags) {
 
 void HandleEdge(bool down) {
   const double now = NowSeconds();
+
+  if (gIgnoreUntilUp.load()) {
+    if (!down) {
+      gIgnoreUntilUp.store(false);
+      return;
+    }
+    if (now - gIgnoredAt.load() < kIgnoreRepeatGapSeconds) {
+      gIgnoredAt.store(now);
+      return;  // still the cancelled hold, auto-repeating
+    }
+    gIgnoreUntilUp.store(false);  // a new press; its predecessor's up was lost
+  }
 
   if (down) {
     if (gHotkeyDown.exchange(true)) return;  // auto-repeat; already down
@@ -244,6 +277,19 @@ CGEventRef TapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event
 
   if (!gListening.load()) return event;
 
+  // Another key went down while the hotkey is held: the user is typing a
+  // shortcut that uses the hotkey as a modifier (fn+Delete, right-⌘+C, an
+  // AltGr accent), not dictating. Tell JS so it can drop the session, and
+  // make sure this press can never count as the first half of a double-tap.
+  // Only the fact is reported — never which key (PLAN §10.5).
+  // `gDownAt` doubles as "not reported yet": once per press, not per repeat.
+  if (type == kCGEventKeyDown && gHotkeyDown.load() && gDownAt > 0.0 && !gIgnoreUntilUp.load() &&
+      !(gConfig.kind == HotkeyKind::Custom && MatchesKeyCode(event))) {
+    gDownAt = 0.0;  // the up edge then reads as "not a tap"
+    gLastPressWasTap = false;
+    EmitHotkeyEvent(3, NowSeconds());
+  }
+
   if (gConfig.kind == HotkeyKind::Fn) {
     // `fn` never produces keyDown/keyUp — only a flags change.
     if (type != kCGEventFlagsChanged) return event;
@@ -285,6 +331,8 @@ CGEventRef TapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event
 void TearDownTap() {
   gListening.store(false);
   gHotkeyDown.store(false);
+  gIgnoreUntilUp.store(false);
+  gTapDegraded.store(false);
 
   // Stop the tap thread's loop first: the source must not be torn out from
   // under a loop that is still running it. Wait for the entry observer's
@@ -334,24 +382,51 @@ void ReleaseCallback() {
 // independent of event delivery. This is the reconciliation source of truth:
 // a tap can be disabled for slowness and another app's active tap can swallow
 // an edge, but CGEventSource state is maintained by the window server itself.
-Napi::Value HotkeyPhysicallyDown(const Napi::CallbackInfo& info) {
-  Napi::Env env = info.Env();
+bool KeyPhysicallyDown() {
   const CGEventSourceStateID state = kCGEventSourceStateCombinedSessionState;
   switch (gConfig.kind) {
-    case HotkeyKind::Fn: {
-      const CGEventFlags flags = CGEventSourceFlagsState(state);
-      return Napi::Boolean::New(env, (flags & kCGEventFlagMaskSecondaryFn) != 0);
-    }
+    case HotkeyKind::Fn:
+      return (CGEventSourceFlagsState(state) & kCGEventFlagMaskSecondaryFn) != 0;
     case HotkeyKind::RightCmd:
-      return Napi::Boolean::New(env, CGEventSourceKeyState(state, kVK_RightCommand));
+      return CGEventSourceKeyState(state, kVK_RightCommand);
     case HotkeyKind::RightOpt:
-      return Napi::Boolean::New(env, CGEventSourceKeyState(state, kVK_RightOption));
+      return CGEventSourceKeyState(state, kVK_RightOption);
     case HotkeyKind::Custom:
-      if (gConfig.customKeyCode < 0) return Napi::Boolean::New(env, false);
-      return Napi::Boolean::New(
-          env, CGEventSourceKeyState(state, static_cast<CGKeyCode>(gConfig.customKeyCode)));
+      if (gConfig.customKeyCode < 0) return false;
+      return CGEventSourceKeyState(state, static_cast<CGKeyCode>(gConfig.customKeyCode));
   }
-  return Napi::Boolean::New(env, false);
+  return false;
+}
+
+Napi::Value HotkeyPhysicallyDown(const Napi::CallbackInfo& info) {
+  return Napi::Boolean::New(info.Env(), KeyPhysicallyDown());
+}
+
+// Is the listener actually able to hear the key? The tap thread re-enables a
+// tap the OS disabled, but a tap whose Input Monitoring grant was revoked and
+// granted again stays dead — only a new tap works. `canUpgrade` reports a fn
+// tap that fell back to listen-only and could now be a suppressing one.
+Napi::Value HotkeyListenerHealth(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  Napi::Object result = Napi::Object::New(env);
+  const bool alive = gListening.load() && gEventTap != nullptr && CGEventTapIsEnabled(gEventTap);
+  result.Set("alive", Napi::Boolean::New(env, alive));
+  result.Set("canUpgrade", Napi::Boolean::New(env, gTapDegraded.load() && AXIsProcessTrusted()));
+  return result;
+}
+
+// Forget the current press. Called after a cancel or a failure, at boot, and
+// by the release watchdog when the tap lost an up edge. The mac build never
+// exported this, so `index.js` adopted a no-op: after the watchdog recovered a
+// lost up, `gHotkeyDown` stayed true and the user's next press was swallowed
+// as auto-repeat — "it works every other time".
+Napi::Value ReleaseHotkeyLatch(const Napi::CallbackInfo& info) {
+  const bool wasDown = gHotkeyDown.exchange(false);
+  if (wasDown && KeyPhysicallyDown()) {
+    gIgnoredAt.store(NowSeconds());
+    gIgnoreUntilUp.store(true);
+  }
+  return info.Env().Undefined();
 }
 
 // ---------------------------------------------------------------------------
@@ -421,6 +496,7 @@ Napi::Value StartHotkeyListener(const Napi::CallbackInfo& info) {
     // without suppression, holding it would type characters.
     gEventTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
                                  kCGEventTapOptionListenOnly, mask, TapCallback, nullptr);
+    gTapDegraded.store(gEventTap != nullptr);
     // (Returning nullptr from a listen-only tap's callback is defined to
     // leave the event stream untouched, so TapCallback needs no change.)
   }
@@ -503,6 +579,37 @@ Napi::Object MakeResult(Napi::Env env, bool ok, const char* error) {
 
 // Synthesize ⌘V into whatever owns input. The clipboard is the main process's
 // job (it already has Electron's pasteboard handling for every flavour).
+/**
+ * Put `text` on the general pasteboard as a *transient, concealed* item
+ * (audit #37). The nspasteboard.org markers tell clipboard managers — Maccy,
+ * Paste, Raycast, Alfred — that this item is a transport, not something the
+ * user copied, so a dictation is not archived in their history. Returns false
+ * when the write did not take; the caller then falls back to a plain write.
+ */
+Napi::Value WriteTransientText(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsString()) return Napi::Boolean::New(env, false);
+  const std::string utf8 = info[0].As<Napi::String>().Utf8Value();
+  @autoreleasepool {
+    NSString* text = [[NSString alloc] initWithBytes:utf8.data()
+                                              length:utf8.size()
+                                            encoding:NSUTF8StringEncoding];
+    if (text == nil) return Napi::Boolean::New(env, false);
+    NSPasteboard* board = [NSPasteboard generalPasteboard];
+    NSArray<NSPasteboardType>* types = @[
+      NSPasteboardTypeString, @"org.nspasteboard.TransientType",
+      @"org.nspasteboard.ConcealedType", @"org.nspasteboard.AutoGeneratedType"
+    ];
+    [board declareTypes:types owner:nil];
+    const BOOL wrote = [board setString:text forType:NSPasteboardTypeString];
+    NSData* marker = [NSData data];
+    [board setData:marker forType:@"org.nspasteboard.TransientType"];
+    [board setData:marker forType:@"org.nspasteboard.ConcealedType"];
+    [board setData:marker forType:@"org.nspasteboard.AutoGeneratedType"];
+    return Napi::Boolean::New(env, wrote == YES);
+  }
+}
+
 Napi::Value SendPasteShortcut(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
 
@@ -1210,8 +1317,11 @@ static Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("startHotkeyListener", Napi::Function::New(env, StartHotkeyListener));
   exports.Set("stopHotkeyListener", Napi::Function::New(env, StopHotkeyListener));
   exports.Set("hotkeyPhysicallyDown", Napi::Function::New(env, HotkeyPhysicallyDown));
+  exports.Set("releaseHotkeyLatch", Napi::Function::New(env, ReleaseHotkeyLatch));
+  exports.Set("hotkeyListenerHealth", Napi::Function::New(env, HotkeyListenerHealth));
 
   exports.Set("sendPasteShortcut", Napi::Function::New(env, SendPasteShortcut));
+  exports.Set("writeTransientText", Napi::Function::New(env, WriteTransientText));
   exports.Set("insertTextViaAccessibility", Napi::Function::New(env, InsertTextViaAccessibility));
   exports.Set("getSelectedText", Napi::Function::New(env, GetSelectedText));
   exports.Set("getTextBeforeCursor", Napi::Function::New(env, GetTextBeforeCursor));

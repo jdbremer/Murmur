@@ -414,7 +414,10 @@ describe('failure paths', () => {
     await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
 
     expect(harness.events.at(-1)).toEqual({ state: 'error', code: 'insert-failed' })
-    expect(harness.persisted).toHaveLength(0)
+    // The words are not lost to a failed paste: saved to history, and left on
+    // the clipboard for the user to paste themselves.
+    expect(harness.persisted).toHaveLength(1)
+    expect(harness.keptOnClipboard).toEqual([harness.insertedText[0]!.trim()])
     expectSettledIdle()
   })
 
@@ -473,14 +476,21 @@ describe('timeouts', () => {
     feed(orchestrator, utterance())
     orchestrator.end()
 
-    // Let the pre-STT guards run, then jump past the stage timeout.
-    await vi.advanceTimersByTimeAsync(1)
+    // Past the post-roll and the pre-STT guards, then past the stage timeout.
+    await vi.advanceTimersByTimeAsync(AUDIO.postRollMs + 1)
     expect(orchestrator.phase).toBe('transcribing')
 
+    // The budget is 30 s plus real time for the audio still to decode.
     await vi.advanceTimersByTimeAsync(TIMEOUTS.sttMs + 10)
+    expect(orchestrator.phase).toBe('transcribing')
+    await vi.advanceTimersByTimeAsync(TIMEOUTS.sttPerAudioSecondMs * 5)
 
     // A timeout gets its own code, distinct from "the engine returned an error".
     expect(harness.events.at(-1)).toEqual({ state: 'error', code: 'timeout' })
+    // ...and the audio is kept rather than cleared with the buffer.
+    expect(harness.rescued).toHaveLength(1)
+    expect(harness.rescued[0]!.reason).toBe('timeout')
+    expect(harness.rescued[0]!.pcm!.length).toBeGreaterThan(0)
     expectSettledIdle()
   })
 
@@ -524,7 +534,7 @@ describe('cancellation', () => {
     orchestrator.begin()
     feed(orchestrator, utterance())
     orchestrator.end()
-    await vi.advanceTimersByTimeAsync(1)
+    await vi.advanceTimersByTimeAsync(AUDIO.postRollMs + 1)
     expect(orchestrator.phase).toBe('transcribing')
 
     orchestrator.cancel()
@@ -895,5 +905,289 @@ describe('command mode (PLAN §18.1)', () => {
 
     expect(harness.insertedText).toEqual(['Hello world, this is a test.'])
     expectSettledIdle()
+  })
+})
+
+describe('keeping the user’s words when something fails', () => {
+  it('does not paste into an app the user switched to; saves it and leaves it on the clipboard', async () => {
+    let calls = 0
+    harness.deps.frontmostApp = () =>
+      calls++ === 0
+        ? { bundleId: 'com.tinyspeck.slackmacgap', name: 'Slack' }
+        : { bundleId: 'com.apple.Safari', name: 'Safari' }
+
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+
+    expect(harness.insertedText).toHaveLength(0)
+    expect(harness.events.at(-1)).toEqual({ state: 'error', code: 'insert-failed' })
+    expect(harness.persisted).toHaveLength(1)
+    expect(harness.keptOnClipboard).toEqual(['Hello world, this is a test.'])
+    expectSettledIdle()
+  })
+
+  it('pastes as usual when the frontmost app cannot be read', async () => {
+    harness.deps.frontmostApp = () => null
+
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(harness.persisted).toHaveLength(1))
+
+    expect(harness.insertedText).toHaveLength(1)
+    expectSettledIdle()
+  })
+
+  it('finishes with the captured audio when the mic disappears mid-utterance', async () => {
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.reportAudioError('The microphone was disconnected.')
+    await vi.waitFor(() => expect(harness.persisted).toHaveLength(1))
+
+    expect(harness.insertedText).toHaveLength(1)
+    expect(harness.rescued).toHaveLength(0)
+    expectSettledIdle()
+  })
+
+  it('ignores a mic error once the audio is complete', async () => {
+    harness.stt.hang()
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('transcribing'))
+
+    orchestrator.reportAudioError('The microphone was disconnected.')
+    expect(orchestrator.phase).toBe('transcribing')
+  })
+
+  it('keeps a long take discarded with Esc, but lets a short one go', () => {
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.cancel()
+    expect(harness.rescued).toHaveLength(0)
+
+    orchestrator.begin()
+    feed(orchestrator, concat(speechLike(6_000), speechLike(6_000, 0.25, 3)))
+    orchestrator.cancel()
+    expect(harness.rescued).toHaveLength(1)
+    expect(harness.rescued[0]!.reason).toBe('cancelled')
+    expectSettledIdle()
+  })
+
+  it('keeps the audio when a quit or pause cancels mid-pipeline', async () => {
+    harness.stt.hang()
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('transcribing'))
+
+    orchestrator.cancel()
+    expect(harness.rescued).toHaveLength(1)
+    expect(harness.rescued[0]!.pcm!.length).toBeGreaterThan(0)
+    expectSettledIdle()
+  })
+
+  it('keeps the audio and the partial text when transcription fails', async () => {
+    harness.stt.transcribeImpl = async () => {
+      throw new Error('whisper-server crashed')
+    }
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+
+    expect(harness.events.at(-1)).toEqual({ state: 'error', code: 'stt-failed' })
+    expect(harness.rescued).toHaveLength(1)
+    expect(harness.rescued[0]!.reason).toBe('stt-failed')
+    expectSettledIdle()
+  })
+
+  it('retries once when the engine restarted under the request', async () => {
+    let attempts = 0
+    harness.stt.transcribeImpl = async () => {
+      attempts += 1
+      if (attempts === 1) {
+        // The sidecar died: the watchdog is bringing it back.
+        harness.stt.status_ = { ...harness.stt.status_, state: 'loading' }
+        setTimeout(() => {
+          harness.stt.status_ = { ...harness.stt.status_, state: 'ready' }
+        }, 300)
+        throw new Error('fetch failed')
+      }
+      return harness.stt.transcript
+    }
+
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(harness.persisted).toHaveLength(1), { timeout: 3_000 })
+
+    expect(attempts).toBe(2)
+    expect(harness.rescued).toHaveLength(0)
+    expectSettledIdle()
+  })
+
+  it('says so when a press arrives while the last dictation is still processing', async () => {
+    harness.stt.hang()
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('transcribing'))
+
+    orchestrator.begin()
+    expect(harness.busyPresses.count).toBe(1)
+    expect(orchestrator.phase).toBe('transcribing')
+  })
+
+  it('a repolish that times out does not abort a live dictation', async () => {
+    vi.useFakeTimers()
+    harness.polish.polishImpl = (request) =>
+      new Promise((_resolve, reject) => {
+        request.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+          once: true,
+        })
+      })
+    const repolish = orchestrator.repolish('ship it on wednesday', 'work').catch((error) => error)
+
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    await vi.advanceTimersByTimeAsync(TIMEOUTS.polishMs + 10)
+
+    expect(await repolish).toBeInstanceOf(Error)
+    // The dictation is still listening, untouched by the repolish's timeout.
+    expect(orchestrator.phase).toBe('listening')
+    expect(harness.events.some((event) => event.state === 'error')).toBe(false)
+  })
+})
+
+describe('recovering a rescued dictation', () => {
+  const item = {
+    ts: 1_700_000_000_000,
+    text: null,
+    appBundleId: 'com.tinyspeck.slackmacgap',
+    appName: 'Slack',
+    appCategory: 'work' as const,
+  }
+
+  it('transcribes the kept audio, polishes it and saves it under the original time', async () => {
+    const result = await orchestrator.recover({ ...item, pcm: utterance() })
+
+    expect(result.text).toBe('Hello world, this is a test.')
+    expect(harness.persisted).toHaveLength(1)
+    expect(harness.persisted[0]).toMatchObject({
+      ts: item.ts,
+      rawText: 'hello world this is a test',
+      polishedText: 'Hello world, this is a test.',
+      appName: 'Slack',
+    })
+    // Nothing is pasted: the place it was spoken into is long gone.
+    expect(harness.insertedText).toHaveLength(0)
+    expect(orchestrator.phase).toBe('idle')
+  })
+
+  it('falls back to the text recognised before the failure when there is no audio', async () => {
+    harness.polish.result = { text: 'Ship it on Friday.', durationMs: 8 }
+    const result = await orchestrator.recover({ ...item, pcm: null, text: 'ship it on friday' })
+
+    expect(harness.persisted[0]!.rawText).toBe('ship it on friday')
+    expect(result.text).toBe('Ship it on Friday.')
+  })
+
+  it('keeps the words raw when polishing fails', async () => {
+    harness.polish.polishImpl = () => Promise.reject(new Error('sidecar gone'))
+    const result = await orchestrator.recover({ ...item, pcm: utterance() })
+
+    expect(result.text).toBe('hello world this is a test')
+    expect(harness.persisted[0]!.polishedText).toBeNull()
+  })
+
+  it('refuses a recording with no speech in it, keeping nothing', async () => {
+    harness.stt.transcript = { text: '', avgLogProb: null, durationMs: 5 }
+    await expect(orchestrator.recover({ ...item, pcm: utterance() })).rejects.toThrow(/No speech/)
+    expect(harness.persisted).toHaveLength(0)
+  })
+
+  it('does not disturb a dictation that is live at the same time', async () => {
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    await orchestrator.recover({ ...item, pcm: utterance() })
+    expect(orchestrator.phase).toBe('listening')
+
+    orchestrator.end()
+    await vi.waitFor(() => expect(harness.insertedText).toHaveLength(1))
+    expect(harness.persisted).toHaveLength(2)
+  })
+})
+
+describe('post-roll at release', () => {
+  it('keeps listening briefly when the user was still talking as they let go', async () => {
+    vi.useFakeTimers()
+    orchestrator.begin()
+    feed(orchestrator, concat(roomTone(200), speechLike(1_200)))
+    orchestrator.end()
+
+    await vi.advanceTimersByTimeAsync(AUDIO.postRollMs - 50)
+    expect(orchestrator.phase).toBe('listening')
+    // The last word arrives during the post-roll, and is kept.
+    feed(orchestrator, speechLike(100))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(orchestrator.phase).not.toBe('listening')
+    vi.useRealTimers()
+    await vi.waitFor(() => expect(harness.persisted).toHaveLength(1))
+    expect(harness.persisted[0]!.durationMs).toBeGreaterThanOrEqual(1_500)
+  })
+
+  it('costs nothing when the audio already ends in silence', async () => {
+    vi.useFakeTimers()
+    orchestrator.begin()
+    feed(orchestrator, concat(roomTone(200), speechLike(1_200), roomTone(600)))
+    orchestrator.end()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(orchestrator.phase).not.toBe('listening')
+    vi.useRealTimers()
+  })
+})
+
+describe('the write-ahead journal', () => {
+  function journaled(): { opened: number; samples: number; discarded: number } {
+    const counts = { opened: 0, samples: 0, discarded: 0 }
+    orchestrator = new DictationOrchestrator({
+      ...harness.deps,
+      journal: {
+        open: () => {
+          counts.opened += 1
+          return {
+            append: (frame) => {
+              counts.samples += frame.length
+            },
+            discard: () => {
+              counts.discarded += 1
+            },
+          }
+        },
+      },
+    })
+    return counts
+  }
+
+  it('spools the audio while listening and forgets it once the text lands', async () => {
+    const counts = journaled()
+    orchestrator.begin()
+    feed(orchestrator, concat(roomTone(200), speechLike(1_200), roomTone(600)))
+    expect(counts.opened).toBe(1)
+    expect(counts.samples).toBeGreaterThan(0)
+    orchestrator.end()
+    await vi.waitFor(() => expect(harness.persisted).toHaveLength(1))
+    expect(counts.discarded).toBe(1)
+  })
+
+  it('forgets it on a cancel too', () => {
+    const counts = journaled()
+    orchestrator.begin()
+    feed(orchestrator, speechLike(500))
+    orchestrator.cancel()
+    expect(counts.discarded).toBe(1)
   })
 })

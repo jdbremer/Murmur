@@ -191,18 +191,178 @@ describe('TextInjector.insert', () => {
     })
   })
 
-  it('dispose() cancels a pending restore', () => {
+  it('dispose() restores a pending clipboard at once, rather than abandoning it', () => {
     vi.useFakeTimers()
     clipboard.write({ text: 'original' })
     const injector = new TextInjector({ native: () => fakeNative(), log })
 
     injector.insert('inserted')
     injector.dispose()
+    // Quitting inside the restore window used to leave the transcript there
+    // and lose what the user had copied.
+    expect(clipboard.readText()).toBe('original')
+  })
+
+  it('carries the original clipboard across a second insert inside the restore window', () => {
+    vi.useFakeTimers()
+    clipboard.write({ text: 'original' })
+    const injector = new TextInjector({ native: () => fakeNative(), log })
+
+    injector.insert('first')
+    injector.insert('second')
     vi.advanceTimersByTime(CLIPBOARD_RESTORE_MS * 5)
 
-    // No restore ran, so the transcript is still there — which is why quitting
-    // mid-insert is the only case where dispose() is the right call.
-    expect(clipboard.readText()).toBe('inserted')
+    expect(clipboard.readText()).toBe('original')
+  })
+
+  it('does not restore over something the user copied during the restore window', () => {
+    vi.useFakeTimers()
+    clipboard.write({ text: 'original' })
+    const injector = new TextInjector({ native: () => fakeNative(), log })
+
+    injector.insert('inserted')
+    clipboard.write({ text: 'copied just now' })
+    vi.advanceTimersByTime(CLIPBOARD_RESTORE_MS * 5)
+
+    expect(clipboard.readText()).toBe('copied just now')
+  })
+
+  it('keepOnClipboard leaves the text for the user and drops a pending restore', () => {
+    vi.useFakeTimers()
+    clipboard.write({ text: 'original' })
+    const injector = new TextInjector({ native: () => fakeNative(), log })
+
+    injector.insert('inserted')
+    expect(injector.keepOnClipboard('not delivered')).toBe(true)
+    vi.advanceTimersByTime(CLIPBOARD_RESTORE_MS * 5)
+
+    expect(clipboard.readText()).toBe('not delivered')
+  })
+})
+
+describe('TextInjector: a paste that went nowhere (audit #36)', () => {
+  /** A field whose text-before-cursor the test controls. */
+  function field(initial: string | null) {
+    let text = initial
+    return {
+      set: (value: string | null) => {
+        text = value
+      },
+      read: () => (text === null ? { ok: false, error: 'unreadable' } : { ok: true, text }),
+    }
+  }
+
+  it('keeps the text on the clipboard and says so when the field did not change', () => {
+    vi.useFakeTimers()
+    clipboard.write({ text: 'user copy' })
+    const focused = field('Dear team, ')
+    const unconfirmed = vi.fn()
+    const injector = new TextInjector({
+      native: () => fakeNative({ getTextBeforeCursor: focused.read }),
+      log,
+      onPasteUnconfirmed: unconfirmed,
+    })
+
+    expect(injector.insert('we shipped it')).toMatchObject({ ok: true, method: 'paste' })
+    vi.advanceTimersByTime(CLIPBOARD_RESTORE_MS + 1_000)
+
+    expect(unconfirmed).toHaveBeenCalledWith('we shipped it')
+    expect(clipboard.readText()).toBe('we shipped it')
+  })
+
+  it('restores as usual when the field changed', () => {
+    vi.useFakeTimers()
+    clipboard.write({ text: 'user copy' })
+    const focused = field('Dear team, ')
+    const unconfirmed = vi.fn()
+    const injector = new TextInjector({
+      native: () =>
+        fakeNative({
+          getTextBeforeCursor: focused.read,
+          sendPasteShortcut: () => {
+            focused.set('Dear team, we shipped it')
+            return { ok: true }
+          },
+        }),
+      log,
+      onPasteUnconfirmed: unconfirmed,
+    })
+
+    injector.insert('we shipped it')
+    vi.advanceTimersByTime(CLIPBOARD_RESTORE_MS + 1_000)
+
+    expect(unconfirmed).not.toHaveBeenCalled()
+    expect(clipboard.readText()).toBe('user copy')
+  })
+
+  it('gives a slow app a second look before calling it', () => {
+    vi.useFakeTimers()
+    clipboard.write({ text: 'user copy' })
+    const focused = field('Dear team, ')
+    const unconfirmed = vi.fn()
+    const injector = new TextInjector({
+      native: () => fakeNative({ getTextBeforeCursor: focused.read }),
+      log,
+      onPasteUnconfirmed: unconfirmed,
+    })
+
+    injector.insert('we shipped it')
+    vi.advanceTimersByTime(CLIPBOARD_RESTORE_MS + 1)
+    focused.set('Dear team, we shipped it') // landed late
+    vi.advanceTimersByTime(1_000)
+
+    expect(unconfirmed).not.toHaveBeenCalled()
+    expect(clipboard.readText()).toBe('user copy')
+  })
+
+  it('never raises the alarm when the field cannot be read', () => {
+    vi.useFakeTimers()
+    clipboard.write({ text: 'user copy' })
+    const unconfirmed = vi.fn()
+    const injector = new TextInjector({
+      native: () => fakeNative({ getTextBeforeCursor: field(null).read }),
+      log,
+      onPasteUnconfirmed: unconfirmed,
+    })
+
+    injector.insert('we shipped it')
+    vi.advanceTimersByTime(CLIPBOARD_RESTORE_MS + 1_000)
+
+    expect(unconfirmed).not.toHaveBeenCalled()
+    expect(clipboard.readText()).toBe('user copy')
+  })
+})
+
+describe('TextInjector: clipboard history (audit #37)', () => {
+  it('writes the transcript through the transient write when the native helper has one', () => {
+    vi.useFakeTimers()
+    const transient = vi.fn((text: string) => {
+      clipboard.writeText(text)
+      return true
+    })
+    const writeText = vi.spyOn(clipboard, 'writeText')
+    const injector = new TextInjector({
+      native: () => fakeNative({ writeTransientText: transient }),
+      log,
+    })
+
+    injector.insert('private words')
+    expect(transient).toHaveBeenCalledWith('private words')
+    // Only the transient write's own call, never a second plain one.
+    expect(writeText).toHaveBeenCalledTimes(1)
+    writeText.mockRestore()
+  })
+
+  it('falls back to a plain write when the transient one is refused', () => {
+    vi.useFakeTimers()
+    const injector = new TextInjector({
+      native: () => fakeNative({ writeTransientText: () => false }),
+      log,
+    })
+    const writeText = vi.spyOn(clipboard, 'writeText')
+    injector.insert('private words')
+    expect(writeText).toHaveBeenCalledWith('private words')
+    writeText.mockRestore()
   })
 })
 

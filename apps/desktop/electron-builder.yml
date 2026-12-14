@@ -63,6 +63,25 @@ asarUnpack:
   - '**/*.node'
   - node_modules/@murmur/native/**
 
+# Electron fuses (audit #40), flipped in the binary at package time. Murmur
+# holds microphone, Input Monitoring and Accessibility grants, and those grants
+# belong to the app bundle — so anything that turns the bundle into a general
+# Node runtime hands them to whoever launches it:
+#  - runAsNode: `ELECTRON_RUN_AS_NODE=1 Murmur.app/…/Murmur script.js`.
+#  - NODE_OPTIONS / --inspect: inject code into, or attach a debugger to, the
+#    signed main process.
+#  - asar integrity + only-from-asar: swap `app.asar` (or drop an `app/`
+#    folder beside it) and the signed binary runs someone else's code.
+# Nothing in the app needs any of them: the ONNX host is a utilityProcess, and
+# the sidecars are their own binaries.
+electronFuses:
+  runAsNode: false
+  enableCookieEncryption: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+
 mac:
   # Regenerated from buildResources/icon.svg by scripts/make-icons.sh.
   icon: buildResources/icon.icns

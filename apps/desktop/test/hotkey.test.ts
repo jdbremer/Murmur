@@ -98,6 +98,10 @@ function makeBridge(
     },
     isHandsFree: () => dictation.handsFree,
     isListening: () => dictation.listening,
+    cancelChord: () => {
+      dictation.log.push('cancel')
+      dictation.listening = false
+    },
   }
   const silentLog = {
     debug() {},
@@ -135,7 +139,7 @@ afterEach(() => {
 })
 
 /** One raw edge, HID state untouched — the watchdog tests set that themselves. */
-function press(type: 'down' | 'up' | 'doubleTap', synthetic = false): void {
+function press(type: 'down' | 'up' | 'doubleTap' | 'chord', synthetic = false): void {
   bridge.handle({ type, timestamp: Date.now(), ...(synthetic ? { synthetic: true } : {}) })
 }
 
@@ -601,5 +605,124 @@ describe('start retry', () => {
     const afterRebind = attempts.slice(1)
     expect(afterRebind.length).toBeGreaterThan(0)
     expect(afterRebind.every((cfg) => cfg.key === 'rightCmd')).toBe(true)
+  })
+})
+
+describe('keeping the listener alive', () => {
+  function bridgeWith(health: { alive: boolean; canUpgrade: boolean }): {
+    starts: number[]
+    releases: { count: number }
+    set: (next: { alive: boolean; canUpgrade: boolean }) => void
+  } {
+    bridge.stop()
+    let current = health
+    const starts: number[] = []
+    const releases = { count: 0 }
+    bridge = makeBridge(config(), () => ({
+      ...makeNative(),
+      startHotkeyListener: () => {
+        starts.push(Date.now())
+        current = { alive: true, canUpgrade: false }
+        return true
+      },
+      releaseHotkeyLatch: () => {
+        releases.count += 1
+      },
+      hotkeyListenerHealth: () => current,
+    }))
+    starts.length = 0
+    current = health
+    return { starts, releases, set: (next) => (current = next) }
+  }
+
+  it('restarts a listener that stopped hearing the key, after two failed checks', () => {
+    const { starts } = bridgeWith({ alive: false, canUpgrade: false })
+    vi.advanceTimersByTime(HOTKEY.livenessMs)
+    expect(starts).toHaveLength(0)
+    vi.advanceTimersByTime(HOTKEY.livenessMs)
+    expect(starts).toHaveLength(1)
+  })
+
+  it('recreates a degraded listener once it can be upgraded', () => {
+    const { starts } = bridgeWith({ alive: true, canUpgrade: true })
+    vi.advanceTimersByTime(HOTKEY.livenessMs)
+    expect(starts).toHaveLength(1)
+  })
+
+  it('never restarts mid-press', () => {
+    const { starts } = bridgeWith({ alive: false, canUpgrade: false })
+    physicallyDown.current = true
+    press('down')
+    vi.advanceTimersByTime(HOTKEY.livenessMs * 3)
+    expect(starts).toHaveLength(0)
+  })
+
+  it('leaves a healthy listener alone', () => {
+    const { starts } = bridgeWith({ alive: true, canUpgrade: false })
+    vi.advanceTimersByTime(HOTKEY.livenessMs * 5)
+    expect(starts).toHaveLength(0)
+  })
+
+  it('clears the native latch when it reconciles a lost release', () => {
+    const { releases } = bridgeWith({ alive: true, canUpgrade: false })
+    physicallyDown.current = true
+    press('down')
+    physicallyDown.current = false
+    vi.advanceTimersByTime(HOTKEY.physicalPollMs * 2 + 10)
+    expect(count('end')).toBe(1)
+    expect(releases.count).toBe(1)
+  })
+})
+
+describe('shortcut chords', () => {
+  // fn+Delete, right-⌘+C, an AltGr accent: the hotkey used as a modifier.
+  // Each used to start a dictation, and two quick ones latched hands-free.
+
+  it('drops the dictation a fresh press started when another key joins it', () => {
+    key('down')
+    vi.advanceTimersByTime(60)
+    press('chord')
+    vi.advanceTimersByTime(40)
+    key('up')
+    vi.advanceTimersByTime(HOTKEY.tapSettleMs + 10)
+    expect(dictation.log).toEqual(['begin', 'cancel'])
+    expect(dictation.listening).toBe(false)
+  })
+
+  it('never lets two quick chords latch hands-free', () => {
+    for (let i = 0; i < 2; i++) {
+      key('down')
+      vi.advanceTimersByTime(30)
+      press('chord')
+      vi.advanceTimersByTime(30)
+      key('up')
+      vi.advanceTimersByTime(60)
+    }
+    expect(count('latch')).toBe(0)
+    expect(dictation.handsFree).toBe(false)
+  })
+
+  it('keeps a dictation the user has been talking through', () => {
+    key('down')
+    vi.advanceTimersByTime(HOTKEY.chordWindowMs + 100)
+    press('chord')
+    key('up')
+    expect(dictation.log).toEqual(['begin', 'end'])
+  })
+
+  it('leaves hands-free alone', () => {
+    nativeDoubleTap()
+    expect(dictation.handsFree).toBe(true)
+    vi.advanceTimersByTime(HOTKEY.doubleTapMs + 50)
+    // A press while latched stops it; a chord on that press changes nothing.
+    key('down')
+    press('chord')
+    key('up')
+    expect(count('cancel')).toBe(0)
+  })
+
+  it('ignores a chord with no press in progress', () => {
+    press('chord')
+    expect(dictation.log).toEqual([])
   })
 })

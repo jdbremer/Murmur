@@ -72,11 +72,17 @@ export class LoopbackCapture {
       })
 
       node.port.onmessage = (event: MessageEvent) => {
-        const data = event.data as { type?: string; pcm?: ArrayBuffer; sampleCount?: number }
-        if (data.type === 'frame' && data.pcm) {
-          this.#options.onFrame(data.pcm, data.sampleCount ?? 0)
+        const data = event.data as { type?: string; pcm?: ArrayBuffer }
+        // The processor posts no count; it was read from a field that never
+        // existed, so every frame went out as `sampleCount: 0`, failed the
+        // contract's `.positive()`, and threw in main about ten times a second.
+        if (data.type === 'frame' && data.pcm && data.pcm.byteLength >= 4) {
+          this.#options.onFrame(data.pcm, data.pcm.byteLength / 4)
         }
       }
+      // The processor only posts frames while streaming (the mic path turns it
+      // on per dictation). Loopback never did, so no frame was ever sent.
+      node.port.postMessage({ type: 'streaming', value: true })
 
       context.createMediaStreamSource(stream).connect(node)
       // A muted sink so the graph is actually pulled — without a destination

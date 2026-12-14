@@ -25,6 +25,15 @@ export const AUDIO = {
   maxUtteranceMs: 5 * 60_000,
   /** Rolling pre-buffer kept while the mic is warm so first syllables survive. */
   preRollMs: 300,
+  /**
+   * Keep listening this long after key-up — but only when the user was still
+   * talking as they let go. Bluetooth mics deliver 100–200 ms late, and a
+   * last word spoken with the release was cut off. Audio that already ends in
+   * silence has nothing to lose, and pays nothing.
+   */
+  postRollMs: 250,
+  /** Max age of a pre-roll frame at key-down; older audio is someone else's. */
+  preRollMaxAgeMs: 1_000,
   // No hands-free silence threshold: a latched session ends when the user
   // says so (tap again, or Esc), never because they stopped to think. The
   // SilenceTracker still exists — meeting capture segments on it, and every
@@ -122,10 +131,44 @@ export const TIMEOUTS = {
    * renderer that never answers (`audio.status` error, crashed page).
    */
   captureStartMs: 3_000,
-  /** STT stage. Whisper turbo budgets ≤1 s; 30 s is a hang, not a slow model. */
+  /**
+   * STT stage, before the allowance below. Whisper turbo budgets ≤1 s for a
+   * tail; 30 s is a hang, not a slow model.
+   */
   sttMs: 30_000,
-  /** Polish stage. Skipped entirely when polishing is off (PLAN §7.3). */
+  /**
+   * Added to {@link sttMs} per second of audio still undecoded at release.
+   *
+   * A fixed 30 s could not hold for both a one-second tail and a five-minute
+   * hands-free take decoded from scratch on a CPU, and the Windows report of
+   * "Took too long" after ninety seconds of speech was exactly that. One
+   * second per second is real time: slower than any engine we ship on any
+   * machine we support, so reaching it still means a hang.
+   */
+  sttPerAudioSecondMs: 1_000,
+  /** How long a dictation waits for an engine that restarted under it. */
+  sttRestartWaitMs: 15_000,
+  /**
+   * Polish stage floor. Skipped entirely when polishing is off (PLAN §7.3).
+   *
+   * Only the floor: the real budget grows with the output the request may
+   * produce, at the decode speed this machine has shown (see
+   * `polishBudgetMs`). A flat 20 s cut long hands-free takes off on slower
+   * machines and, worse, was shared with a model reloading after its idle
+   * unload — so the first dictation after a break timed out to raw text.
+   */
   polishMs: 20_000,
+  /** Ceiling on the scaled polish budget: past this it is a hang, not a slow model. */
+  polishMaxMs: 120_000,
+  /** Prompt processing (prefill) allowance on top of the decode time. */
+  polishPrefillMs: 5_000,
+  /**
+   * Decode speed assumed before one has been measured. Deliberately low —
+   * a CPU-only 3B model — so the first polish of a session is not cut short.
+   */
+  polishAssumedTokensPerSec: 8,
+  /** Extra time when the model has to be loaded (after the idle unload) first. */
+  polishColdLoadMs: 45_000,
   /** Clipboard swap + ⌘V + AX fallback. */
   insertMs: 5_000,
   /** Sidecar health-check probe before a model is declared ready. */
@@ -253,6 +296,13 @@ export const HOTKEY = {
    */
   tapSettleMs: 450,
   /**
+   * A chord (another key pressed while the hotkey is held) within this long
+   * of the press cancels the dictation it started: fn+Delete is an edit, not
+   * speech. Later than this the user has been talking and the chord is a
+   * slip — the session keeps going rather than throwing the speech away.
+   */
+  chordWindowMs: 1_500,
+  /**
    * While a physical hold is live, the bridge asks the HID system this often
    * whether the key is actually still down. Event delivery can lose an up —
    * a tap disabled for slowness, another app's active tap — and a lost up
@@ -266,4 +316,10 @@ export const HOTKEY = {
    * without a relaunch — a dictation key must never be silently dead.
    */
   startRetryMs: 3000,
+  /**
+   * How often a running listener's health is checked. A dead key is found
+   * within two of these, while the native side's own 5 s re-enable gets the
+   * first chance to fix it.
+   */
+  livenessMs: 10_000,
 } as const

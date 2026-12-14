@@ -18,7 +18,7 @@ import { SessionConfidence } from '../engines/stt/transcript'
 import { AUDIO, MEETING } from '../config'
 import type { TranscribeQueue } from '../engines/stt-queue'
 import type { SttEngine } from '../engines/types'
-import { createLogger, type Logger } from '../logging'
+import { createLogger, redact, type Logger } from '../logging'
 import { transcriptPath } from './filename'
 import { looksLikeBleed, MicHoldback } from './holdback'
 import { TrackSegmenter, type MeetingSegmentCut } from './segmenter'
@@ -377,7 +377,7 @@ export class MeetingRecorder extends EventEmitter<MeetingRecorderEvents> {
         // they were until a margin is measured for them.
         const score = engine.id === 'onnx-runtime' ? transcript.avgLogProb : null
         if (session.confidence.isInvention(text, score)) {
-          this.#log.info(`dropped a likely invention: ${JSON.stringify(text)}`)
+          this.#log.info(`dropped a likely invention: ${redact(text)}`)
           return
         }
         session.confidence.note(score)

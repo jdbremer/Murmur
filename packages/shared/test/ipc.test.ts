@@ -282,16 +282,18 @@ describe('typed IPC — messages (renderer → main)', () => {
     expect(handler).not.toHaveBeenCalled()
   })
 
-  it('rejects a malformed frame at the receiver too', () => {
+  it('drops a malformed frame at the receiver, reporting it instead of throwing', () => {
     const bus = createFakeBus()
-    const main = createMainIpc(bus.ipcMain)
+    const invalid = vi.fn()
+    const main = createMainIpc(bus.ipcMain, { onInvalidMessage: invalid })
     const handler = vi.fn()
     main.receive('audio.frame', handler)
 
     expect(() =>
       bus.ipcRenderer.send('audio.frame', { pcm: new ArrayBuffer(8), sampleCount: 0, ts: 0 }),
-    ).toThrow(IpcValidationError)
+    ).not.toThrow()
     expect(handler).not.toHaveBeenCalled()
+    expect(invalid).toHaveBeenCalledWith(expect.any(IpcValidationError))
   })
 
   it('accepts status reports from the capture renderer', () => {

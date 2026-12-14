@@ -67,6 +67,10 @@ export interface MurmurNative {
   sendPasteShortcut(): NativeActionResult
   /** HID-truth: is the configured hotkey physically held right now? */
   hotkeyPhysicallyDown(): boolean
+  /** Can the listener still hear the key, and could it be upgraded? */
+  hotkeyListenerHealth(): { alive: boolean; canUpgrade: boolean }
+  /** Clipboard write marked transient/concealed for clipboard managers and history. */
+  writeTransientText(text: string): boolean
   /** AX fallback for apps that drop synthetic keystrokes. */
   insertTextViaAccessibility(text: string): NativeActionResult
   /** The focused element's selection; ok:true with empty text = no selection. */

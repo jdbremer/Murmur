@@ -4,6 +4,7 @@
     "lib": ["ES2023"],
     "types": ["node"]
   },
+  "exclude": ["test/dom/**"],
   "include": [
     "src/main/**/*.ts",
     "src/preload/**/*.ts",

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ExternalEndpoint } from '@murmur/shared'
 
@@ -250,5 +250,54 @@ describe('ExternalSttEngine.transcribe', () => {
     })
     await engine.transcribe(audio, utterance)
     expect(sentHeaders(fake.calls[0])['authorization']).toBe('Bearer secret')
+  })
+})
+
+describe('ExternalSttEngine recovery', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('comes back by itself when a server that was down starts answering', async () => {
+    vi.useFakeTimers()
+    let up = false
+    const fake = server(() => {
+      if (!up) throw new TypeError('fetch failed')
+      return serves('phonon-2')
+    })
+    const engine = new ExternalSttEngine({ endpoint: endpoint(), fetchImpl: fake.fetchImpl })
+    await engine.load(null, utterance)
+    expect(engine.status().state).toBe('unavailable')
+
+    up = true
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(engine.status().state).toBe('ready')
+    await engine.dispose()
+  })
+
+  it('notices a server that went away mid-session', async () => {
+    let up = true
+    const fake = server((url) => {
+      if (!up) throw new TypeError('fetch failed')
+      return url.endsWith('/models') ? serves('phonon-2') : json({ text: 'hi' })
+    })
+    const engine = new ExternalSttEngine({ endpoint: endpoint(), fetchImpl: fake.fetchImpl })
+    await engine.load(null, utterance)
+    expect(engine.status().state).toBe('ready')
+
+    up = false
+    await expect(engine.transcribe(audio, utterance)).rejects.toThrow()
+    await vi.waitFor(() => expect(engine.status().state).toBe('unavailable'))
+    await engine.dispose()
+  })
+
+  it('sends the text before a segment, so a pause is not decoded as a sentence end', async () => {
+    const fake = server((url) =>
+      url.endsWith('/models') ? serves('phonon-2') : json({ text: 'ok' }),
+    )
+    const engine = new ExternalSttEngine({ endpoint: endpoint(), fetchImpl: fake.fetchImpl })
+    await engine.transcribe(audio, { ...utterance, context: 'If I hosted this myself' })
+
+    expect(sentForm(fake.calls.at(-1)).get('prompt')).toBe('If I hosted this myself')
   })
 })

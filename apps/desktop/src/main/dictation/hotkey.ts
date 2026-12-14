@@ -70,6 +70,11 @@ export interface HotkeyIntents {
   isHandsFree(): boolean
   /** Is an utterance currently listening? Toggle activation asks, for the same reason. */
   isListening(): boolean
+  /**
+   * Drop the utterance a press just started, without inserting anything: the
+   * press turned out to be a shortcut chord (fn+Delete), not dictation.
+   */
+  cancelChord?(): void
 }
 
 export interface HotkeyBridgeOptions {
@@ -118,6 +123,12 @@ export class HotkeyBridge {
   #startRetry: NodeJS.Timeout | null = null
   /** Log the refusal once per outage, not once per retry. */
   #startRetryLogged = false
+  /**
+   * Polls the listener's health while it runs. A key that went dead — Input
+   * Monitoring revoked and granted again, a hook thread that died — used to
+   * stay dead while the Hub said everything was granted.
+   */
+  #liveness: NodeJS.Timeout | null = null
 
   constructor(options: HotkeyBridgeOptions) {
     this.#native = options.native
@@ -169,6 +180,7 @@ export class HotkeyBridge {
       if (this.#startRetryLogged) this.#log.info('hotkey listener recovered')
       this.#startRetryLogged = false
       this.#log.info(`listening for ${describeKey(config)}`)
+      this.#armLiveness(config)
     } catch (error) {
       this.#running = false
       this.#log.warn('native hotkey listener threw:', error)
@@ -199,6 +211,8 @@ export class HotkeyBridge {
       clearTimeout(this.#startRetry)
       this.#startRetry = null
     }
+    if (this.#liveness !== null) clearInterval(this.#liveness)
+    this.#liveness = null
     this.#stopWatchdog()
     this.#cancelSettlingTap()
     this.#pressAt = null
@@ -249,6 +263,11 @@ export class HotkeyBridge {
     if (event.type === 'up') {
       if (activation === 'toggle') return
       this.#release(now)
+      return
+    }
+
+    if (event.type === 'chord') {
+      this.#chord(now)
       return
     }
 
@@ -318,6 +337,28 @@ export class HotkeyBridge {
       return
     }
     this.#intents.begin()
+  }
+
+  /**
+   * Another key went down while the hotkey was held. Under hold activation a
+   * fresh press that turns out to be a shortcut drops the session it began;
+   * either way the press can no longer be a tap, so two quick fn+Delete
+   * presses never latch hands-free.
+   */
+  #chord(now: number): void {
+    const pressAt = this.#pressAt
+    if (pressAt === null) return
+    this.#lastPressWasTap = false
+    // Only a press that began the session owns it. A press that latched,
+    // stopped or continued a settling tap is left alone, as is one the user
+    // has been talking through for a while.
+    if (!this.#holding || now - pressAt > HOTKEY.chordWindowMs) return
+    if (this.#config?.activation === 'toggle') return
+    this.#holding = false
+    // The up that follows must not read as a quick tap that opens a double-tap.
+    this.#pressAt = pressAt - HOTKEY.tapMaxMs - 1
+    this.#log.info('hotkey used in a shortcut — dropping the dictation it started')
+    this.#intents.cancelChord?.()
   }
 
   /** An `up` under hold activation. */
@@ -411,9 +452,49 @@ export class HotkeyBridge {
       if (misses < 2) return
       this.#log.warn('hotkey release was lost in delivery; reconciling from HID state')
       this.#stopWatchdog()
+      // The native layer never saw the up either and still thinks the key is
+      // held; without this, the user's next real press is swallowed there as
+      // auto-repeat.
+      try {
+        native.releaseHotkeyLatch()
+      } catch (error) {
+        this.#log.warn('releasing the native latch failed:', error)
+      }
       this.handle({ type: 'up', timestamp: this.#now(), synthetic: true })
     }, HOTKEY.physicalPollMs)
     this.#watchdog.unref?.()
+  }
+
+  #armLiveness(config: HotkeyConfig): void {
+    const native = this.#native()
+    if (!native.hotkeyListenerHealth) return
+    let misses = 0
+    this.#liveness = setInterval(() => {
+      // Never mid-press: restarting the listener drops the hold in progress.
+      if (!this.#running || this.#pressAt !== null) return
+      let health: { alive: boolean; canUpgrade: boolean }
+      try {
+        health = native.hotkeyListenerHealth!()
+      } catch {
+        return
+      }
+      if (health.canUpgrade) {
+        this.#log.info('Accessibility is now granted; recreating the hotkey listener')
+        this.start(config)
+        return
+      }
+      if (health.alive) {
+        misses = 0
+        return
+      }
+      // Two in a row: the native side re-enables a tap the OS disabled every
+      // five seconds, and a check can land just before it does.
+      misses += 1
+      if (misses < 2) return
+      this.#log.warn('the hotkey listener stopped hearing the key; restarting it')
+      this.start(config)
+    }, HOTKEY.livenessMs)
+    this.#liveness.unref?.()
   }
 
   #stopWatchdog(): void {

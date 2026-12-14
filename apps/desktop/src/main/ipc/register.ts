@@ -51,11 +51,14 @@ import type { CodeContextReader } from '../dictation/code-context'
 import type { TextInjector } from '../dictation/injector'
 import type { WindowManager } from '../windows/manager'
 import type { CaptureController } from '../audio/controller'
+import type { RescueStore } from '../store/rescue'
+import type { FailureLog } from '../store/failures'
+import { buildDiagnosticReport } from '../diagnostics'
 import type { AudioCaptureStatus, AudioDeviceList } from '@murmur/shared'
 import { AUDIO } from '../config'
 import { framePcm } from '../audio/buffer'
 import { describeNative, native } from '../native'
-import { createLogger } from '../logging'
+import { createLogger, logFilePath } from '../logging'
 import { checkPermissions, requestPermission } from '../permissions'
 import {
   checkForUpdate,
@@ -116,6 +119,10 @@ export interface IpcContext {
   transcriber: FileTranscriber
   /** Grounded chat over the user's own history (PLAN §2.2.9). */
   ask: AskService
+  /** Dictations that failed after the user spoke. */
+  rescue: RescueStore
+  /** Where and why dictations failed, with no words (Reliability panel). */
+  failures: FailureLog
   /**
    * The Bar renderer has finished its start-up rehearsal — main decides
    * whether the window it lent for it stays up (see `WindowManager.beginBarWarmup`).
@@ -290,6 +297,41 @@ export function registerIpcHandlers(context: IpcContext): MainIpc {
     context.dictations.clear()
   })
 
+  // -- rescued dictations --------------------------------------------------
+  ipc.handle('rescue.list', () => context.rescue.list())
+  ipc.handle('rescue.retry', async ({ id }) => {
+    const item = context.rescue.get(id)
+    if (!item) throw new Error('That recording is no longer kept.')
+    const { text } = await orchestrator.recover({
+      ts: item.ts,
+      pcm: item.hasAudio ? context.rescue.audio(id) : null,
+      text: item.text,
+      appBundleId: item.appBundleId,
+      appName: item.appName,
+      appCategory: item.appCategory,
+    })
+    // Saved to history first, so a failed clipboard write costs nothing.
+    context.rescue.remove(id)
+    ipc.broadcast(windows.uiWebContents(), 'history.changed', context.dictations.stats())
+    let copied = false
+    try {
+      clipboard.writeText(text)
+      copied = true
+    } catch (error) {
+      log.warn('could not copy a recovered dictation:', error)
+    }
+    return { text, copied }
+  })
+  ipc.handle('rescue.copy', ({ id }) => {
+    const text = context.rescue.get(id)?.text?.trim()
+    if (!text) return false
+    clipboard.writeText(text)
+    return true
+  })
+  ipc.handle('rescue.discard', ({ id }) => {
+    context.rescue.remove(id)
+  })
+
   // -- export / backup (PLAN §10.5) ----------------------------------------
   ipc.handle('data.exportHistory', async ({ format, ids, search }) => {
     // "Everything" has to mean everything, including the rows the renderer
@@ -422,6 +464,47 @@ export function registerIpcHandlers(context: IpcContext): MainIpc {
   ipc.handle('insights.reset', () => {
     context.dictations.resetInsights()
     return readInsights()
+  })
+  ipc.handle('insights.reliability', () => context.failures.summary())
+
+  // -- diagnostics ---------------------------------------------------------
+  ipc.handle('diagnostics.export', async () => {
+    const stamp = new Date().toISOString().slice(0, 10)
+    const { canceled, filePath } = await dialog.showSaveDialog({
+      title: 'Save a diagnostic report',
+      defaultPath: join(app.getPath('downloads'), `murmur-diagnostics-${stamp}.txt`),
+      filters: [{ name: 'Text', extensions: ['txt'] }],
+    })
+    if (canceled || !filePath) return { path: null }
+
+    const { arch, platform, release, cpus, totalmem } = await import('node:os')
+    const report = await buildDiagnosticReport({
+      app: {
+        version: app.getVersion(),
+        electron: process.versions.electron ?? '',
+        chrome: process.versions.chrome ?? '',
+        node: process.versions.node,
+      },
+      os: {
+        platform: platform(),
+        arch: arch(),
+        release: release(),
+        cpus: cpus().length,
+        memoryGb: Math.round(totalmem() / 1024 ** 3),
+      },
+      settings: settings.get(),
+      engines: context.engines.status(),
+      reliability: context.failures.summary(),
+      failures: context.failures.recent(50),
+      logDirectory: logFilePath() ? app.getPath('logs') : null,
+    })
+    await writeFile(filePath, report, 'utf8')
+    shell.showItemInFolder(filePath)
+    return { path: filePath }
+  })
+  ipc.handle('diagnostics.openLogs', async () => {
+    const error = await shell.openPath(app.getPath('logs'))
+    if (error) throw new Error(error)
   })
 
   // -- dictionary ----------------------------------------------------------
@@ -571,7 +654,12 @@ export function registerIpcHandlers(context: IpcContext): MainIpc {
       ipc.broadcast(windows.uiWebContents(), 'audio.captureChanged', status)
     }
     if (status.status === 'error') orchestrator.reportAudioError(status.message)
-    if (status.status === 'ready') orchestrator.reportAudioReady()
+    if (status.status === 'ready') {
+      if (status.fallbackFrom) {
+        log.warn('the chosen microphone is missing; using the system default for now')
+      }
+      orchestrator.reportAudioReady()
+    }
   })
   ipc.handle('audio.captureStatus', () => captureStatus)
   // The capture renderer meters at ~30 Hz; main is only the relay to the Bar,

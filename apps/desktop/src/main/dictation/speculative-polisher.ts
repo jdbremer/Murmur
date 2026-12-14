@@ -21,13 +21,19 @@ export class SpeculativePolisher {
     result: Promise<PolishResult | null>
   } | null = null
 
-  start(engine: PolishEngine, request: PolishRequest, signal: AbortSignal): void {
+  start(
+    engine: PolishEngine,
+    request: PolishRequest,
+    signal: AbortSignal,
+    /** The same scaled budget the final polish would get (audit #33). */
+    timeoutMs: number = TIMEOUTS.polishMs,
+  ): void {
     if (!engine.prepare || signal.aborted) return // only local engines opt in
     if (this.#matches(engine, request)) return
     this.cancel()
     const abort = new AbortController()
     const progress = { started: false, settled: false }
-    const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(TIMEOUTS.polishMs)])
+    const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(timeoutMs)])
     const result = Promise.resolve()
       .then(() => {
         combined.throwIfAborted()

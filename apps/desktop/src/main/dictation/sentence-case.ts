@@ -58,14 +58,62 @@ export function continuesSentence(before: string | null): boolean {
 }
 
 /**
+ * Words that are ordinary lower-case words when they continue a sentence.
+ *
+ * The opening word used to be lowercased whatever it was, so dictating "Sarah
+ * signed off" after "we met with " gave "we met with sarah signed off" (audit
+ * #34). A name is not knowable from the word alone, so the rule flips: only a
+ * word known to be ordinary is lowercased. The list is the function words and
+ * common sentence openers a continuation actually begins with — a capital left
+ * on anything else is the mild, visible error the header prefers.
+ */
+const ORDINARY = new Set(
+  (
+    'a about above after again against all also although always an and another any anyway ' +
+    'are as at back be because been before being below besides between both but by can ' +
+    'could did do does doing done down during each either else even ever every except few ' +
+    'finally first for from further had has have having he her here hers herself him ' +
+    'himself his how however if in instead into is it its itself just last later least ' +
+    'less let like maybe me meanwhile might more moreover most much must my myself near ' +
+    'neither never next no nor not now of off often on once one only or other otherwise ' +
+    'our ours ourselves out over perhaps please plus probably quite rather really same ' +
+    'second she should since so some someone something sometimes soon still such than ' +
+    'thanks that the their theirs them themselves then there therefore these they this ' +
+    'those though through thus to today together tomorrow too toward towards under unless ' +
+    'until up upon us usually very was we well were what whatever when whenever where ' +
+    'whereas whether which while who whoever whom whose why will with within without ' +
+    'would yes yet you your yours yourself yourselves ' +
+    "it's that's there's what's let's we're we've we'll they're they've they'll you're " +
+    "you've you'll he's she's isn't aren't wasn't weren't don't doesn't didn't can't " +
+    "couldn't won't wouldn't shouldn't haven't hasn't hadn't " +
+    'add ask check get give go keep make need see send set take tell try use want ' +
+    'actually basically hello hey hi honestly oh ok okay sure yeah'
+  ).split(' '),
+)
+
+export interface SentenceCaseOptions {
+  /**
+   * Text that carries its own capitals and must arrive as written: snippet
+   * expansions, the user's dictionary, code identifiers in view. When the
+   * text opens with one of them the capital stays.
+   */
+  keep?: Iterable<string>
+}
+
+/**
  * Lowercase the first character when continuing a sentence.
  *
- * Only the first character, and only when it is a lone capital heading a word
- * that is otherwise lower case. "NASA launched it" and "I think so" both keep
- * their capitals: an acronym and a pronoun are capitalised wherever they land,
- * and mangling them would be a worse error than the one being fixed.
+ * Only the first character, and only when it heads a word known to be
+ * ordinary ({@link ORDINARY}), or one the same text also uses in lower case.
+ * "NASA launched it", "I think so" and "Sarah said" all keep their capitals:
+ * an acronym, a pronoun and a name are capitalised wherever they land, and
+ * mangling them would be a worse error than the one being fixed.
  */
-export function applySentenceCase(text: string, before: string | null): string {
+export function applySentenceCase(
+  text: string,
+  before: string | null,
+  options: SentenceCaseOptions = {},
+): string {
   if (!continuesSentence(before)) return text
 
   const first = text.slice(0, 1)
@@ -79,5 +127,35 @@ export function applySentenceCase(text: string, before: string | null): string {
   }
   if (firstWord === 'I' || firstWord.startsWith("I'")) return text
 
+  for (const kept of options.keep ?? []) {
+    const trimmed = kept.trim()
+    if (
+      trimmed.length > 0 &&
+      trimmed[0] !== trimmed[0]!.toLowerCase() &&
+      text.startsWith(trimmed)
+    ) {
+      return text
+    }
+  }
+
+  // Normalise the curly apostrophe and trailing punctuation: "It’s," → "it's".
+  const bare = firstWord
+    .replace(/[\u2019]/g, "'")
+    .replace(/[^\p{L}\p{N}']+$/u, '')
+    .toLowerCase()
+  const ordinary =
+    ORDINARY.has(bare) ||
+    // The text itself uses the word in lower case further on, so here it is
+    // capitalised only because it opens the text.
+    (bare.length > 0 &&
+      new RegExp(`(^|[^\\p{L}])${escapeRegExp(bare)}($|[^\\p{L}])`, 'u').test(
+        text.slice(firstWord.length),
+      ))
+  if (!ordinary) return text
+
   return first.toLowerCase() + text.slice(1)
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }

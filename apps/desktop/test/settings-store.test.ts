@@ -69,6 +69,28 @@ describe('SettingsStore', () => {
     warn.mockRestore()
   })
 
+  it('keeps every valid field when one stored field is invalid, and keeps the original', () => {
+    const stored = {
+      ...createDefaultSettings(),
+      sttModelId: 'parakeet-tdt-0.6b-v3',
+      historyRetention: { mode: 'off' },
+      // A value this build does not know — chosen in a newer version, say.
+      appearance: 'neon',
+    }
+    writeFileSync(file(), JSON.stringify(stored), 'utf8')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    const store = new SettingsStore(file())
+    warn.mockRestore()
+
+    // One bad field used to reset the model choice and retention with it.
+    expect(store.get().sttModelId).toBe('parakeet-tdt-0.6b-v3')
+    expect(store.get().historyRetention).toEqual({ mode: 'off' })
+    expect(store.get().appearance).toBe(createDefaultSettings().appearance)
+    expect(store.recovery?.dropped).toEqual(['appearance'])
+    expect(readFileSync(store.recovery!.backupPath!, 'utf8')).toContain('neon')
+  })
+
   it('rejects a patch that would produce invalid settings', () => {
     const store = new SettingsStore(file())
     expect(() => store.set({ appearance: 'neon' } as never)).toThrowError()

@@ -44,6 +44,7 @@ const api: MurmurApi = {
     getState: () => ipc.invoke('dictation.getState'),
     subscribe: (listener) => ipc.on('dictation.state', listener),
     onLevel: (listener) => ipc.on('audio.level', listener),
+    onBusy: (listener) => ipc.on('dictation.busy', listener),
     cancel: () => ipc.invoke('dictation.cancel'),
     startHandsFree: () => ipc.invoke('dictation.startHandsFree'),
     stopHandsFree: () => ipc.invoke('dictation.stopHandsFree'),
@@ -120,10 +121,22 @@ const api: MurmurApi = {
     stats: () => ipc.invoke('history.stats'),
     subscribe: (listener) => ipc.on('history.changed', listener),
   },
+  rescue: {
+    list: () => ipc.invoke('rescue.list'),
+    retry: (request) => ipc.invoke('rescue.retry', request),
+    copy: (request) => ipc.invoke('rescue.copy', request),
+    discard: (request) => ipc.invoke('rescue.discard', request),
+    subscribe: (listener) => ipc.on('rescue.changed', listener),
+  },
 
   insights: {
     get: () => ipc.invoke('insights.get'),
     reset: () => ipc.invoke('insights.reset'),
+    reliability: () => ipc.invoke('insights.reliability'),
+  },
+  diagnostics: {
+    export: () => ipc.invoke('diagnostics.export'),
+    openLogs: () => ipc.invoke('diagnostics.openLogs'),
   },
 
   notes: {

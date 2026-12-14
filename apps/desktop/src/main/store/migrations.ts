@@ -596,12 +596,75 @@ export const MIGRATIONS: readonly Migration[] = Object.freeze([
       db.exec(`ALTER TABLE ask_turns ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0`)
     },
   },
+  {
+    version: 10,
+    name: 'rescued-dictations',
+    up(db) {
+      // Dictations that failed after the user had spoken (store/rescue.ts).
+      //
+      // Deliberately not rows in `dictations`: those are things that landed,
+      // and everything downstream — Insights, streaks, Ask's retrieval, the
+      // FTS index — counts them as such. A rescue is a promise that the words
+      // were not thrown away, and becomes a `dictations` row only once the user
+      // recovers it. The audio lives in a file beside the database, named here.
+      db.exec(`
+        CREATE TABLE rescued_dictations (
+          id            TEXT PRIMARY KEY,
+          ts            INTEGER NOT NULL,
+          reason        TEXT NOT NULL,
+          message       TEXT NOT NULL DEFAULT '',
+          text          TEXT,
+          audio_file    TEXT,
+          duration_ms   INTEGER NOT NULL DEFAULT 0,
+          app_bundle_id TEXT,
+          app_name      TEXT,
+          app_category  TEXT NOT NULL DEFAULT 'other',
+          stt_model     TEXT
+        );
+        CREATE INDEX idx_rescued_dictations_ts ON rescued_dictations (ts DESC);
+      `)
+    },
+  },
+  {
+    version: 11,
+    name: 'dictation-failures',
+    up(db) {
+      // One row per dictation that ended in an error (store/failures.ts), for
+      // the Reliability panel and the diagnostic export. Never any of the
+      // user's words: the stage, the error code, the engine, and the short
+      // message the pill showed. Kept apart from `rescued_dictations`, which
+      // exists only when there were words worth saving and is pruned in two
+      // weeks — a failure rate needs every failure, for longer.
+      db.exec(`
+        CREATE TABLE dictation_failures (
+          id     INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts     INTEGER NOT NULL,
+          stage  TEXT NOT NULL,
+          code   TEXT NOT NULL,
+          engine TEXT,
+          detail TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX idx_dictation_failures_ts ON dictation_failures (ts DESC);
+      `)
+    },
+  },
 ])
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.reduce(
   (highest, migration) => Math.max(highest, migration.version),
   0,
 )
+
+/**
+ * The database was written by a newer Murmur. Not corruption, and never a
+ * reason to move the file aside: the history in it is fine, this build just
+ * cannot read it. Running an older build — a DMG from last month, a dev
+ * checkout of an old branch, which shares the same data folder — must leave
+ * it exactly as it found it.
+ */
+export class NewerSchemaError extends Error {
+  override readonly name = 'NewerSchemaError'
+}
 
 export function currentVersion(db: Database): number {
   const row = db.pragma('user_version', { simple: true })
@@ -624,7 +687,7 @@ export function migrate(db: Database): MigrationResult {
   const from = currentVersion(db)
 
   if (from > LATEST_SCHEMA_VERSION) {
-    throw new Error(
+    throw new NewerSchemaError(
       `Database schema version ${from} is newer than this build supports ` +
         `(${LATEST_SCHEMA_VERSION}). Update Murmur, or restore a backup.`,
     )

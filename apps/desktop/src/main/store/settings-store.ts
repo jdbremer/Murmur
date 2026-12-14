@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import {
@@ -32,6 +32,14 @@ export interface SettingsStoreEvents {
 export class SettingsStore extends EventEmitter<SettingsStoreEvents> {
   readonly filePath: string
   #settings: Settings
+  /**
+   * Set when the file on disk could not be used as it was: the stored fields
+   * that were dropped (or `['*']` when nothing could be read), and where the
+   * original was copied. Boot reads this to skip anything destructive that
+   * would act on a default the user never chose — the history retention sweep
+   * above all.
+   */
+  recovery: { dropped: string[]; backupPath: string | null } | null = null
 
   constructor(filePath: string) {
     super()
@@ -74,16 +82,59 @@ export class SettingsStore extends EventEmitter<SettingsStoreEvents> {
       return createDefaultSettings()
     }
 
+    let parsed: unknown
     try {
-      // `parse` fills in any key this version added since the file was written.
-      return SettingsSchema.parse(JSON.parse(raw))
+      parsed = JSON.parse(raw)
     } catch (error) {
-      console.warn(
-        `[settings] ${this.filePath} is unreadable, falling back to defaults:`,
-        error instanceof Error ? error.message : error,
-      )
+      this.#recovered(['*'], error)
       return createDefaultSettings()
     }
+
+    // `parse` fills in any key this version added since the file was written.
+    const whole = SettingsSchema.safeParse(parsed)
+    if (whole.success) return whole.data
+
+    // One field this build cannot accept — a value chosen in a newer version,
+    // an option since removed, a hand edit — used to reset *everything* to
+    // defaults, and the next change then wrote those defaults over the file.
+    // The model choice, the endpoints and history retention went with it, and
+    // a retention of "off" became 90 days, so the boot sweep deleted older
+    // history for good. Keep every stored field that is still valid instead.
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      this.#recovered(['*'], whole.error)
+      return createDefaultSettings()
+    }
+    let candidate: Record<string, unknown> = { ...createDefaultSettings() }
+    const dropped: string[] = []
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const trial = { ...candidate, [key]: value }
+      if (SettingsSchema.safeParse(trial).success) candidate = trial
+      else dropped.push(key)
+    }
+    const recovered = SettingsSchema.safeParse(candidate)
+    if (!recovered.success) {
+      this.#recovered(['*'], recovered.error)
+      return createDefaultSettings()
+    }
+    this.#recovered(dropped, whole.error)
+    return recovered.data
+  }
+
+  /** Keep the unreadable original beside the real file before anything rewrites it. */
+  #recovered(dropped: string[], error: unknown): void {
+    let backupPath: string | null = `${this.filePath}.bad-${Date.now()}`
+    try {
+      copyFileSync(this.filePath, backupPath)
+    } catch {
+      backupPath = null
+    }
+    this.recovery = { dropped, backupPath }
+    console.warn(
+      `[settings] ${this.filePath} could not be used as stored; ` +
+        `${dropped.includes('*') ? 'fell back to defaults' : `reset ${dropped.join(', ')}`}` +
+        `${backupPath ? ` (original kept at ${backupPath})` : ''}:`,
+      error instanceof Error ? error.message : error,
+    )
   }
 
   #write(settings: Settings): void {
