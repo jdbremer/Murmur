@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AUDIO, TIMEOUTS } from '../src/main/config'
 import { DictationOrchestrator } from '../src/main/dictation/orchestrator'
+import type { PolishRequest } from '../src/main/engines/types'
 import { createHarness, type OrchestratorHarness } from './helpers/fakes'
 import { concat, roomTone, speechLike } from './helpers/pcm'
 
@@ -663,6 +664,34 @@ describe('polish skipping (PLAN §3.2.4)', () => {
 
     expect(harness.polish.requests).toHaveLength(0)
     expect(harness.persisted[0]!.polishModelId).toBeNull()
+    expectSettledIdle()
+  })
+
+  it('holds Clean to the edit lattice only when the setting asks for it', async () => {
+    const final = (): PolishRequest | undefined =>
+      harness.polish.requests.filter((request) => !request.speculative).at(-1)
+
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(harness.persisted).toHaveLength(1))
+    expect(final()?.lattice).toBeUndefined()
+
+    harness.settings.editLattice = true
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(harness.persisted).toHaveLength(2))
+    const words = final()?.lattice?.tokens.map((token) => token.norm)
+    expect(words).toEqual(['hello', 'world', 'this', 'is', 'a', 'test'])
+
+    // Rewrite tightens phrasing, which the lattice rules out: it stays free.
+    harness.settings.polishingLevel = 'rewrite'
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+    await vi.waitFor(() => expect(harness.persisted).toHaveLength(3))
+    expect(final()?.lattice).toBeUndefined()
     expectSettledIdle()
   })
 

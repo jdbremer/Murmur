@@ -23,6 +23,8 @@ import {
 } from '../types'
 import { ChatClient, endpointWarnings } from './client'
 import { unwrapModelOutput, unwrapTranscript } from './prompt'
+import { compileGrammar } from './gbnf'
+import { enforceLattice } from './lattice'
 import { phraseReuseArgs, serverHelp } from './capabilities'
 import { abortable } from '../abort'
 import { inferenceThreads } from '../threads'
@@ -185,8 +187,25 @@ export class LlamaCppPolishEngine implements PolishEngine {
       fetchImpl: (url, init) => loopbackFetch(url, init),
       streamCompletions: true,
     })
-    const completion = await client.complete(request)
-    const text = unwrapModelOutput(completion.text, unwrapTranscript(request.userText))
+    const lattice = request.lattice
+    const completion = await client.complete(
+      request,
+      lattice ? { grammar: compileGrammar(lattice) } : {},
+    )
+    let text: string
+    if (lattice) {
+      // No unwrapping: tags, preambles and second thoughts are not paths, and
+      // the cleanup that strips them could cut a legitimate paragraph. Checked
+      // anyway, because a server that ignored the grammar would otherwise be
+      // trusted with exactly the output it failed to constrain.
+      const held = enforceLattice(lattice, completion.text)
+      if (held.projected && !completion.truncated) {
+        this.#log.warn('llama-server returned text outside the edit lattice; projected it back')
+      }
+      text = held.text
+    } else {
+      text = unwrapModelOutput(completion.text, unwrapTranscript(request.userText))
+    }
     return {
       text,
       durationMs: performance.now() - started,

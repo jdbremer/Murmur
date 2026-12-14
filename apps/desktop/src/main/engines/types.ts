@@ -1,5 +1,7 @@
 import type { EngineStatus, InferenceMetrics, ModelEngine, Transcript } from '@murmur/shared'
 
+import type { EditLattice } from './polish/lattice'
+
 export type InferenceObserver = (
   event: 'queued' | 'started' | 'ready' | 'firstToken' | 'completed' | 'failed' | 'cancelled',
   metrics?: InferenceMetrics,
@@ -94,6 +96,12 @@ export interface PolishRequest {
   onTiming?: InferenceObserver
   /** Local speculative work may be preempted by final dictation. */
   speculative?: boolean
+  /**
+   * Hold the output to these edits of the transcript (polish/lattice.ts). The
+   * bundled server is constrained to it while decoding; an endpoint that
+   * cannot take a grammar has its free output projected onto it afterwards.
+   */
+  lattice?: EditLattice
 }
 
 export interface PolishResult {

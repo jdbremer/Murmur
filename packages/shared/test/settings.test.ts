@@ -21,6 +21,7 @@ describe('SettingsSchema', () => {
       micDeviceId: null,
       language: 'en',
       polishingLevel: 'clean',
+      editLattice: false,
       audioRetention: { mode: 'off' },
       historyRetention: { mode: 'days', days: 90 },
       launchAtLogin: false,
