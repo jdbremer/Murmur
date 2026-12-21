@@ -450,6 +450,12 @@ export interface PillVisual {
   tone: 'success' | 'error' | null
   /** The small mark at the pill's leading edge while listening. */
   badge: 'handsFree' | 'command' | null
+  /**
+   * Other takes in flight (see {@link describeQueue}): a dot for each take
+   * still on its way, and a red one when one of them failed. At the trailing
+   * edge; `null` when there are none, which is every lone dictation.
+   */
+  queue: QueueMark | null
   /** The glyph beside the label, for `step` and `message`. */
   glyph: 'sparkle' | 'moon' | 'pen' | 'warning' | null
   label: string
@@ -489,6 +495,7 @@ export function describePill(
 
 function describeState(event: DictationEvent, recording: boolean, look: PillLook): PillVisual {
   const words = describeWords(event)
+  const queue = describeQueue(event)
   const size = PILL_LOOKS[look]
   const working = { width: size.width, height: size.height }
   const common = {
@@ -500,9 +507,10 @@ function describeState(event: DictationEvent, recording: boolean, look: PillLook
     label: '',
     timer: false,
     recording,
-    ariaLabel: words.ariaLabel,
+    ariaLabel: words.ariaLabel + queueWords(queue),
     announce: words.announce,
     caption: null,
+    queue,
   } satisfies Partial<PillVisual>
 
   switch (event.state) {
@@ -561,6 +569,42 @@ function describeState(event: DictationEvent, recording: boolean, look: PillLook
       }
     }
   }
+}
+
+export interface QueueMark {
+  /** Takes still on their way besides the one shown: one dot each. */
+  count: number
+  /** One of them failed; its error is shown once they have all settled. */
+  failed: boolean
+}
+
+/**
+ * The marks for takes in flight besides the one on the pill.
+ *
+ * A press while an earlier take is still being transcribed or polished starts
+ * a new take (orchestrator.ts). The take being recorded owns the pill — its
+ * waveform, its badge, its timer — and the earlier ones are only this: small
+ * dots at the trailing edge, one per take, breathing while they work. A take
+ * that lands simply removes its dot; the text arriving in the app is the
+ * feedback, and the ✓ is kept for the last. One that fails turns into a red
+ * dot rather than an error over the top of someone still speaking.
+ */
+export function describeQueue(event: DictationEvent): QueueMark | null {
+  if (event.state !== 'listening' && event.state !== 'processing' && event.state !== 'inserting')
+    return null
+  const count = event.queued ?? 0
+  const failed = event.queueFailed === true
+  return count > 0 || failed ? { count, failed } : null
+}
+
+/** The queue marks, said: appended to the state's own words. */
+function queueWords(queue: QueueMark | null): string {
+  if (!queue) return ''
+  const parts: string[] = []
+  if (queue.count > 0)
+    parts.push(`${queue.count} more ${queue.count === 1 ? 'dictation' : 'dictations'} on the way`)
+  if (queue.failed) parts.push('one did not make it')
+  return ` — ${parts.join(', ')}`
 }
 
 /** The error pill's width: its label, its glyph and padding, within bounds. */
@@ -768,6 +812,9 @@ function clusterButtons(event: DictationEvent): ClusterButton[] {
  * are measured from that corner (x along the bottom edge, y up the side), for
  * the bottom-left case; the bottom-right one is its mirror image.
  */
+/** Clear of the active disc and of hovering's growth, with a hair to spare. */
+const NUB_QUEUE_X = 42 + 6 + 4
+
 export const NUB = {
   /** The sliver that shows when nothing is happening. */
   idleRadius: 22,
@@ -841,6 +888,13 @@ export const NUB = {
    * where the pill puts it at its leading edge.
    */
   badge: { x: 10, y: 3, size: 10 },
+  /**
+   * The queue's dots (see {@link describeQueue}), on a black chip just outside
+   * the disc along the bottom edge. Inside, every spot is spoken for — the
+   * fan runs from 10° to 80° and out to its full reach, the badge and the
+   * mark take the rest — and the dots must not be mistaken for a ray.
+   */
+  queue: { x: NUB_QUEUE_X, y: 3, height: 11 },
   /** The meeting-recording light, up the side, inside even the idle sliver. */
   recordingLight: { x: 3, y: 14, size: 5 },
   /**

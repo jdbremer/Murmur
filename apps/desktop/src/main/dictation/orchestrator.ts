@@ -4,6 +4,7 @@ import {
   expandSnippetsWithCount,
   type AppCategory,
   type DictationErrorCode,
+  type DictationEvent,
   type DictationRecord,
   type DictionaryEntry,
   type InsightsFixes,
@@ -165,9 +166,8 @@ export interface OrchestratorDeps {
    */
   rescue?(item: RescueInput): void
   /**
-   * A press arrived while the previous dictation was still being processed,
-   * so nothing is recording it. Used for feedback; the press itself is not
-   * queued yet.
+   * A press was refused because too many earlier takes are still on their way
+   * ({@link MAX_PENDING_TAKES}), so nothing is recording it. Used for feedback.
    */
   onBusyPress?(): void
   /** High-rate mic level for the Bar's waveform. */
@@ -260,36 +260,33 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   readonly #log: Logger
   readonly #now: () => number
 
-  readonly #buffer = new UtteranceBuffer()
   readonly #preRoll = new PreRollBuffer()
-  #silence = new SilenceTracker(AUDIO.sampleRate)
 
-  #phase: Phase = 'idle'
-  #handsFree = false
-  #abort: AbortController | null = null
-  #stageTimer: NodeJS.Timeout | null = null
-  #context: UtteranceContext | null = null
-  /** Guards against a second `finish()` from a racing hotkey-up + auto-finalise. */
-  #finishing = false
   /**
-   * Bumped by `cancel()` and by `#fail()`. `#finish()` captures it at the start
-   * and re-checks after every `await`, which is how a late engine rejection
-   * from a *superseded* run is told apart from one that is still live.
-   *
-   * The distinction matters: a timeout aborts the shared controller before it
-   * rejects, so "the signal is aborted" alone cannot mean "the user cancelled".
-   * Treating those the same is precisely how a loop ends up stuck in
-   * `processing` with no error — the dead end PLAN §15.1 forbids.
+   * The take the mic is recording, if any. At most one: a second press while
+   * it is live is a stuck key or a race, never a new take.
    */
-  #runId = 0
-  #incremental: IncrementalTranscriber | StreamingTranscriber | null = null
-  readonly #speculation = new SpeculativePolisher()
+  #capture: Run | null = null
+  /**
+   * Takes past listening that have not yet pasted or failed, oldest first —
+   * which is press order, because only one take records at a time. The head
+   * is the one that pastes next, and the one the pill shows once nothing is
+   * recording.
+   */
+  #queue: Run[] = []
+  /** The newest take's {@link Run.turn}: what a take pressed now must wait for. */
+  #lastTurn: Promise<void> = Promise.resolve()
+  /**
+   * A take that failed while others were still in flight. Not shown then — an
+   * error would end the pill mid-capture — but marked on it, and shown in
+   * place of the ✓ once everything has settled. The latest wins, so a message
+   * that says "it's on your clipboard" is still true when it is read.
+   */
+  #held: { code: DictationErrorCode; message: string } | null = null
+  #nextRunId = 0
   /** This machine's measured decode speed, for scaling the polish budget. */
   readonly #polishRate = new PolishRate()
   #polishRateModel: string | null = null
-  #releasePolish: (() => void) | null = null
-  #prepareAbort: AbortController | null = null
-  #preparedEngine: PolishEngine | null = null
 
   constructor(deps: OrchestratorDeps) {
     super()
@@ -298,34 +295,41 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     this.#now = deps.now ?? (() => Date.now())
   }
 
+  /**
+   * What the loop is doing, as the user sees it: `listening` while anything
+   * records, else the stage of the take that pastes next.
+   */
   get phase(): Phase {
-    return this.#phase
+    if (this.#capture) return 'listening'
+    return this.#queue[0]?.phase ?? 'idle'
   }
 
   get handsFree(): boolean {
-    return this.#handsFree
+    return this.#capture?.handsFree ?? false
   }
 
   // -- entry points --------------------------------------------------------
 
   /** Hotkey pressed (or hands-free started). */
   begin(options: { handsFree?: boolean } = {}): void {
-    if (this.#phase !== 'idle') {
-      // A second down while busy is a stuck key or a race. Ignore it rather
-      // than tearing down an utterance the user is in the middle of.
-      //
-      // Past listening, though, it is usually neither: it is someone holding
-      // the key again to carry on while the last sentence is still being
-      // polished. Nothing records that press, so it must not be silent — a
-      // debug line was the only trace, and the whole second utterance vanished.
-      if (this.#phase !== 'listening') {
-        this.#log.info(`press while ${this.#phase}; not recording it`)
-        this.#deps.onBusyPress?.()
-      } else {
-        this.#log.debug(`ignoring begin() while ${this.#phase}`)
-      }
+    if (this.#capture) {
+      // A second down while recording is a stuck key or a race. Ignore it
+      // rather than tearing down an utterance the user is in the middle of.
+      this.#log.debug('ignoring begin() while listening')
       return
     }
+    if (this.#queue.length >= MAX_PENDING_TAKES) {
+      // Past this the takes are not keeping up with the speaker — an engine
+      // that has stalled, most likely — and a fourth would only wait on it too.
+      this.#log.info(`press with ${this.#queue.length} takes still pending; not recording it`)
+      this.#deps.onBusyPress?.()
+      return
+    }
+    // Earlier takes are still on their way: someone holding the key again to
+    // carry on while the last sentence is being polished. Recorded now, pasted
+    // after them (see `#finish`).
+    const behind = this.#queue.length > 0
+    if (behind) this.#log.info(`press while ${this.#queue.length} take(s) pending; recording it`)
 
     const settings = this.#deps.settings()
 
@@ -338,23 +342,23 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     // Refuse before recording rather than after transcribing.
     const precheck = this.#deps.injector.precheck()
     if (!precheck.ok && precheck.reason === 'secure-input') {
-      this.#fail('secure-input', precheck.message)
+      this.#refuse('secure-input', precheck.message)
       return
     }
     if (!precheck.ok && precheck.reason === 'elevated-target') {
       // Surface as insert-failed with the UIPI next-action message (G9).
-      this.#fail('insert-failed', precheck.message)
+      this.#refuse('insert-failed', precheck.message)
       return
     }
 
     const stt = this.#deps.stt()
     if (!stt) {
-      this.#fail('stt-failed', 'No speech-to-text model is ready. Pick one in the Hub.')
+      this.#refuse('stt-failed', 'No speech-to-text model is ready. Pick one in the Hub.')
       return
     }
     const status = stt.status()
     if (status.state !== 'ready') {
-      this.#fail('stt-failed', status.detail || 'The speech-to-text engine is not ready.')
+      this.#refuse('stt-failed', status.detail || 'The speech-to-text engine is not ready.')
       return
     }
 
@@ -376,11 +380,13 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       // dictation for the rest of the session.
       return engine !== null && canPolish(engine.status())
     })()
-    const selection = handsFree || !polishReady ? null : (this.#deps.selection?.() ?? null)
+    // A take pressed behind others never edits a selection either: whatever is
+    // selected now is likely to be replaced by an earlier take's paste before
+    // this one is ready, and the instruction would land on the wrong text.
+    const selection =
+      handsFree || !polishReady || behind ? null : (this.#deps.selection?.() ?? null)
 
-    this.#handsFree = handsFree
-    this.#finishing = false
-    this.#context = {
+    const context: UtteranceContext = {
       startedAt: this.#now(),
       latency: new DictationLatency(this.#deps.monotonicNow),
       sttEngine: stt,
@@ -402,24 +408,50 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       text: null,
       journal: null,
     }
-    this.#context.journal = this.#openJournal(this.#context)
+    context.journal = this.#openJournal(context)
 
-    this.#buffer.clear()
-    this.#silence = new SilenceTracker(AUDIO.sampleRate)
+    let settle!: () => void
+    const settled = new Promise<void>((resolve) => {
+      settle = resolve
+    })
+    // Only a take pressed behind others has anything to wait for: with the
+    // queue empty, every earlier take has already settled.
+    const waitFor = behind ? this.#lastTurn : null
+    const turn = waitFor ? Promise.all([waitFor, settled]).then(() => undefined) : settled
+    this.#lastTurn = turn
+    const run: Run = {
+      id: ++this.#nextRunId,
+      context,
+      abort: new AbortController(),
+      buffer: new UtteranceBuffer(),
+      silence: new SilenceTracker(AUDIO.sampleRate),
+      phase: 'listening',
+      handsFree,
+      finishing: false,
+      ended: false,
+      incremental: null,
+      stageTimer: null,
+      speculation: new SpeculativePolisher(),
+      prepareAbort: null,
+      preparedEngine: null,
+      releasePolish: null,
+      waitFor,
+      turn,
+      settle,
+    }
+    this.#capture = run
+
     // Prepend the warm pre-roll so the first syllables are not clipped.
     const preRoll = this.#preRoll.snapshot()
     if (preRoll.length > 0) {
-      this.#buffer.push(preRoll)
-      this.#context.journal?.append(preRoll)
+      run.buffer.push(preRoll)
+      context.journal?.append(preRoll)
     }
     this.#preRoll.clear()
 
-    this.#phase = 'listening'
-    this.#abort = new AbortController()
-    const context = this.#context
-    const signal = this.#abort.signal
+    const signal = run.abort.signal
     const speculate = (text: string): void => {
-      if (signal.aborted || this.#phase !== 'listening') return
+      if (signal.aborted || run.phase !== 'listening') return
       const engine = this.#deps.polish()
       const raw = this.#deps.applyDictionary(text.trim()).text.trim()
       if (
@@ -430,7 +462,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         return
       const request = this.#polishRequest(context, raw)
       if (request)
-        this.#speculation.start(
+        run.speculation.start(
           engine,
           {
             ...request,
@@ -454,7 +486,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       const offline = context.settings.streamingRedecode ? this.#deps.offlineStt?.() : null
       streaming = new StreamingTranscriber({
         stream,
-        buffer: this.#buffer,
+        buffer: run.buffer,
         signal,
         fallback: (pcm, requestSignal) => this.#transcribe(context, pcm, requestSignal),
         ...(offline
@@ -463,15 +495,15 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
                 this.#transcribeOffline(context, offline, pcm, requestSignal),
             }
           : {}),
-        onSpeech: () => this.#speculation.cancel(),
+        onSpeech: () => run.speculation.cancel(),
         onPause: speculate,
         observe: context.latency.observer('stt'),
       })
     }
-    this.#incremental =
+    run.incremental =
       streaming ??
       new IncrementalTranscriber({
-        buffer: this.#buffer,
+        buffer: run.buffer,
         signal,
         transcribe: (pcm, requestSignal, preceding) =>
           this.#transcribe(context, pcm, requestSignal, preceding),
@@ -479,14 +511,14 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         windowMs: context.sttEngine.id === 'whisper-cpp' ? DICTATION_STREAM.windowMs : 0,
         // whisper-server walks long audio in its own windows; the rest cannot.
         ...(context.sttEngine.id === 'whisper-cpp' ? {} : { maxDecodeMs: 25_000 }),
-        onSpeech: () => this.#speculation.cancel(),
+        onSpeech: () => run.speculation.cancel(),
         onPartial: speculate,
       })
     context.latency.mark('capture', 'requested')
     this.#deps.audio.start(settings.micDeviceId)
-    this.#deps.machine.startListening(this.#handsFree, selection !== null)
-    this.#armStage(TIMEOUTS.captureStartMs + AUDIO.maxUtteranceMs, 'listening')
-    this.#preparePolish(context)
+    this.#render()
+    this.#armStage(run, TIMEOUTS.captureStartMs + AUDIO.maxUtteranceMs, 'listening')
+    this.#preparePolish(run)
   }
 
   /** Hotkey released. In hands-free mode this is a no-op (VAD finalises). */
@@ -501,81 +533,82 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    * more often a gesture than an attempt to dictate.
    */
   end(options: { fromTap?: boolean } = {}): void {
-    if (this.#phase !== 'listening') return
-    if (this.#handsFree) return
-    void this.#finish({ quietNoSpeech: options.fromTap === true, postRoll: true })
+    const run = this.#capture
+    if (!run || run.handsFree) return
+    void this.#finish(run, { quietNoSpeech: options.fromTap === true, postRoll: true })
   }
 
   /** Latch hands-free mode (double-tap). */
   startHandsFree(): void {
-    if (this.#phase === 'listening' && this.#finishing) {
+    const run = this.#capture
+    if (run?.finishing) {
       // Already flushing toward a transcript. Latching here used to show the
       // hands-free pill on a session that the finish then tore down, which is
       // exactly how a double-tap "sometimes didn't stay on".
       this.#log.debug('ignoring startHandsFree() while the utterance is finishing')
       return
     }
-    if (this.#phase === 'listening') {
-      this.#handsFree = true
+    if (run) {
+      run.handsFree = true
       // Hands-free never edits a selection: a latched session would fire the
       // edit on its first silence and then keep dictating over the result. If
       // this hold began in command mode, demote it to plain dictation.
-      if (this.#context && this.#context.mode === 'command') {
-        this.#context.mode = 'dictate'
-        this.#context.selection = null
-        this.#speculation.cancel()
-        this.#preparePolish(this.#context)
+      if (run.context.mode === 'command') {
+        run.context.mode = 'dictate'
+        run.context.selection = null
+        run.speculation.cancel()
+        this.#preparePolish(run)
       }
-      this.#deps.machine.startListening(true, false)
+      this.#render()
       return
     }
-    if (this.#phase === 'idle') this.begin({ handsFree: true })
+    this.begin({ handsFree: true })
   }
 
   /** Leave hands-free mode, finalising whatever has been said so far. */
   stopHandsFree(): void {
-    if (!this.#handsFree) return
-    this.#handsFree = false
-    if (this.#phase === 'listening') void this.#finish({ postRoll: true })
+    const run = this.#capture
+    if (!run?.handsFree) return
+    run.handsFree = false
+    void this.#finish(run, { postRoll: true })
   }
 
   /**
-   * Cancel from any state (Esc, tray pause, quit). Idempotent.
+   * Cancel. Idempotent, and safe from idle.
+   *
+   * `scope: 'capture'` (Esc, the cancel chord) discards only the take being
+   * recorded. Earlier takes still on their way carry on and paste: Esc is
+   * armed only while listening, so it can only ever have been aimed at the
+   * take the user is speaking. Everything else — tray pause, quit — is
+   * `'all'`, the default, and stops every take, each one rescued.
    *
    * `emitError` is false for a deliberate user cancel — the Bar should just
    * close, not flash "cancelled" at someone who pressed Escape on purpose.
    */
-  cancel(options: { emitError?: boolean; message?: string } = {}): void {
-    const wasBusy = this.#phase !== 'idle'
-    if (wasBusy && this.#context) this.#rescueOnCancel(this.#context)
-    this.#runId += 1
-    this.#abort?.abort()
-    this.#releaseWork()
-    this.#abort = null
-    this.#clearStage()
-    this.#buffer.clear()
+  cancel(options: { emitError?: boolean; message?: string; scope?: 'capture' | 'all' } = {}): void {
+    const all = (options.scope ?? 'all') === 'all'
+    if (!all && !this.#capture) return
+    const runs = [...(this.#capture ? [this.#capture] : []), ...(all ? this.#queue : [])]
+    for (const run of runs) {
+      this.#rescueOnCancel(run)
+      this.#endRun(run)
+    }
     this.#preRoll.clear()
-    this.#dropContext()
-    this.#handsFree = false
-    this.#finishing = false
-    this.#phase = 'idle'
-    this.#deps.audio.stop()
-    try {
-      this.#deps.releaseHotkeyLatch?.()
-    } catch {
-      /* ignore */
+    if (all) {
+      this.#held = null
+      this.#deps.audio.stop()
+      this.#releaseLatch()
     }
 
-    if (!wasBusy) {
+    if (runs.length === 0) {
       this.#deps.machine.reset()
       return
     }
-
-    if (options.emitError) {
-      this.#deps.machine.fail('cancelled', options.message ?? 'Cancelled')
-    } else {
-      this.#deps.machine.reset()
-    }
+    this.#show(
+      options.emitError
+        ? { kind: 'error', code: 'cancelled', message: options.message ?? 'Cancelled' }
+        : { kind: 'quiet' },
+    )
   }
 
   /**
@@ -586,21 +619,22 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    * frame is a 10 Hz stutter, not a waveform (PLAN §2.1).
    */
   pushFrame(frame: Float32Array): void {
-    if (this.#phase !== 'listening') {
+    const run = this.#capture
+    if (!run) {
       // Between utterances the mic stays warm; keep the rolling pre-roll fresh.
       this.#preRoll.push(frame)
       return
     }
 
-    const accepted = this.#buffer.push(frame)
-    if (accepted) this.#context?.journal?.append(frame)
-    this.#context?.latency.frame()
-    this.#silence.push(frame)
-    if (accepted && !this.#finishing) this.#incremental?.push(frame)
+    const accepted = run.buffer.push(frame)
+    if (accepted) run.context.journal?.append(frame)
+    run.context.latency.frame()
+    run.silence.push(frame)
+    if (accepted && !run.finishing) run.incremental?.push(frame)
 
-    if (!accepted && this.#buffer.capped) {
+    if (!accepted && run.buffer.capped) {
       this.#log.info('utterance hit the length cap; finalising')
-      void this.#finish()
+      void this.#finish(run)
       return
     }
 
@@ -621,26 +655,27 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    * to throw away what was already captured: the utterance finishes with the
    * audio it has. And past listening the audio is already complete, so a mic
    * error then (a meeting's lease seeing the unplug) has nothing to do with
-   * this dictation at all.
+   * those takes at all.
    */
   reportAudioError(message: string): void {
-    if (this.#phase === 'idle') return
-    if (this.#phase !== 'listening') {
-      this.#log.info(`mic error while ${this.#phase} ignored; the audio was complete: ${message}`)
+    const run = this.#capture
+    if (!run) {
+      if (this.#queue.length > 0)
+        this.#log.info(`mic error while ${this.phase} ignored; the audio was complete: ${message}`)
       return
     }
-    if (this.#finishing) return
-    const capturedMs = (this.#buffer.sampleCount * 1000) / AUDIO.sampleRate
+    if (run.finishing) return
+    const capturedMs = (run.buffer.sampleCount * 1000) / AUDIO.sampleRate
     if (capturedMs >= AUDIO.minUtteranceMs) {
       this.#log.warn(`mic lost mid-utterance (${message}); finishing with what was captured`)
-      void this.#finish()
+      void this.#finish(run)
       return
     }
-    this.#fail('mic-unavailable', message)
+    this.#failRun(run, 'mic-unavailable', message)
   }
 
   reportAudioReady(): void {
-    if (this.#phase === 'listening') this.#context?.latency.mark('capture', 'ready')
+    this.#capture?.context.latency.mark('capture', 'ready')
   }
 
   /** Release timers and in-flight work. Called on quit. */
@@ -651,49 +686,55 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
   // -- the pipeline --------------------------------------------------------
 
-  async #finish(options: { quietNoSpeech?: boolean; postRoll?: boolean } = {}): Promise<void> {
-    if (this.#finishing || this.#phase !== 'listening') return
-    this.#finishing = true
-
-    const context = this.#context
-    if (!context) {
-      this.cancel()
-      return
-    }
-
-    this.#runId += 1
-    const runId = this.#runId
+  /**
+   * Take one run from release to paste.
+   *
+   * Every `await` is followed by a check of `run.ended`: that is how a late
+   * engine rejection from a run that was cancelled, or already failed by a
+   * timeout, is told apart from one that is still live. A timeout aborts the
+   * run's controller before it rejects, so "the signal is aborted" alone
+   * cannot mean "the user cancelled" — and treating those the same is
+   * precisely how a loop ends up stuck in `processing` with no error, the dead
+   * end PLAN §15.1 forbids.
+   */
+  async #finish(
+    run: Run,
+    options: { quietNoSpeech?: boolean; postRoll?: boolean } = {},
+  ): Promise<void> {
+    if (run.finishing || run.ended || run.phase !== 'listening') return
+    run.finishing = true
+    const context = run.context
 
     context.latency.mark('capture', 'release')
-    this.#clearStage()
+    this.#clearStage(run)
     // Still talking at the release: let the last word arrive.
     if (
       options.postRoll === true &&
-      this.#silence.sawSpeech &&
-      this.#silence.trailingSilenceMs < AUDIO.postRollMs
+      run.silence.sawSpeech &&
+      run.silence.trailingSilenceMs < AUDIO.postRollMs
     ) {
       await new Promise((resolve) => setTimeout(resolve, AUDIO.postRollMs))
-      if (this.#runId !== runId) return
+      if (run.ended) return
     }
     if (this.#deps.audio.finish) {
       try {
         await this.#deps.audio.finish()
       } catch {
-        if (this.#runId !== runId) return
+        if (run.ended) return
         this.#deps.audio.stop()
       }
-      if (this.#runId !== runId) return
+      if (run.ended) return
     } else this.#deps.audio.stop()
     context.latency.endCapture()
 
-    const pcm = this.#buffer.drain()
+    const pcm = run.buffer.drain()
     context.pcm = pcm
     const durationMs = Math.round((pcm.length * 1000) / AUDIO.sampleRate)
 
     // Guard 1: nothing was recorded at all.
     if (durationMs < AUDIO.minUtteranceMs) {
       this.#log.debug(`utterance too short (${durationMs} ms)`)
-      this.#noSpeech(options.quietNoSpeech === true)
+      this.#noSpeech(run, options.quietNoSpeech === true)
       return
     }
 
@@ -701,27 +742,31 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     const trimmed = trimSilence(pcm, AUDIO.sampleRate)
     if (trimmed.silent || trimmed.pcm.length === 0) {
       this.#log.debug('VAD found no speech')
-      this.#noSpeech(options.quietNoSpeech === true)
+      this.#noSpeech(run, options.quietNoSpeech === true)
       return
     }
     const speechMs = Math.round((trimmed.pcm.length * 1000) / AUDIO.sampleRate)
     if (speechMs < AUDIO.minUtteranceMs) {
-      this.#noSpeech(options.quietNoSpeech === true)
+      this.#noSpeech(run, options.quietNoSpeech === true)
       return
     }
 
-    this.#abort ??= new AbortController()
-    const { signal } = this.#abort
+    const { signal } = run.abort
+
+    // The mic is free from here: the next press starts a new take while this
+    // one transcribes, polishes and waits its turn to paste.
+    this.#capture = null
+    this.#queue.push(run)
 
     // -- STT ---------------------------------------------------------------
-    this.#phase = 'transcribing'
-    this.#deps.machine.startProcessing('transcribing', context.mode === 'command')
+    run.phase = 'transcribing'
+    this.#render()
 
     // The budget covers what is left to decode, not a flat 30 s: after a long
     // hands-free take, or once a partial failed and the whole utterance must
     // be decoded again, a fixed figure was a guaranteed timeout — and a
     // timeout cost the user everything they had said.
-    const incremental = this.#incremental
+    const incremental = run.incremental
     const pendingSamples = incremental?.pendingSamples(pcm.length) ?? trimmed.pcm.length
     const sttBudgetMs =
       TIMEOUTS.sttMs + (pendingSamples / AUDIO.sampleRate) * TIMEOUTS.sttPerAudioSecondMs
@@ -732,19 +777,20 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         sttBudgetMs,
         'transcribing',
         incremental?.finish(pcm) ?? this.#transcribe(context, trimmed.pcm, signal),
+        run.abort,
       )
     } catch (error) {
       // Superseded by a cancel: that path already reset the machine.
-      if (this.#runId !== runId) return
+      if (run.ended) return
       context.text = incremental?.text ?? null
       this.#failKeeping(
-        context,
+        run,
         error instanceof StageTimeoutError ? 'timeout' : 'stt-failed',
         describe(error, 'Transcription failed'),
       )
       return
     }
-    if (this.#runId !== runId) return
+    if (run.ended) return
 
     // Dictionary replacements run here, before polishing (PLAN §6.4), so the
     // history row and the polish prompt both see the corrected spelling. The
@@ -754,8 +800,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     const rawText = replaced.text.trim()
     if (rawText.length === 0) {
       if (speechMs >= RESCUE_EMPTY_TRANSCRIPT_MS)
-        this.#failKeeping(context, 'no-speech', 'Didn’t catch that')
-      else this.#fail('no-speech', 'Didn’t catch that')
+        this.#failKeeping(run, 'no-speech', 'Didn’t catch that')
+      else this.#failRun(run, 'no-speech', 'Didn’t catch that')
       return
     }
     context.text = rawText
@@ -763,8 +809,26 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
     // -- command mode: the speech is an instruction, not content -------------
     if (context.mode === 'command' && context.selection) {
-      await this.#finishCommand(context, runId, rawText, transcript.durationMs, durationMs)
+      await this.#finishCommand(run, rawText, transcript.durationMs, durationMs)
       return
+    }
+
+    // -- wait for the takes pressed before this one --------------------------
+    // Pastes land in press order: a take never pastes before an earlier one
+    // has pasted, failed or been cancelled. An earlier failure does not hold
+    // this one back — its words are rescued on their own, and these are no
+    // less wanted for it.
+    //
+    // Waited for here, before polishing rather than before pasting: the model
+    // has one slot, so polishing alongside an earlier take only queues behind
+    // it — with this take's polish timeout already running. Its transcription
+    // has overlapped already, which is where the time is won.
+    if (run.waitFor) {
+      await run.waitFor
+      if (run.ended) return
+      // The cursor read at this press predates the earlier takes' pastes,
+      // which have since moved it: read it again for the casing and spacing.
+      context.textBefore = this.#deps.textBeforeCursor?.() ?? null
     }
 
     // -- polish (skippable) ------------------------------------------------
@@ -777,7 +841,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
 
     if (polishEngine && !shouldSkipPolish(rawText, level) && level !== 'off') {
       const status = polishEngine.status()
-      if (!this.#canUsePolish(polishEngine)) {
+      if (!this.#canUsePolish(run, polishEngine)) {
         // Silence here is what let a permanent skip pass for a preference:
         // the model reads "Loaded" in the Hub, the text arrives unpolished,
         // and nothing anywhere says the two disagree.
@@ -787,8 +851,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
             `${status.detail ? ` (${status.detail})` : ''}`,
         )
       } else {
-        this.#phase = 'polishing'
-        this.#deps.machine.startProcessing('polishing')
+        run.phase = 'polishing'
+        this.#render()
         polishModelId = context.settings.polishModelId ?? status.modelId
 
         const polishStarted = context.latency.elapsed()
@@ -797,11 +861,12 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
           const result = await this.#withTimeout(
             this.#polishBudget(polishEngine, request.maxTokens),
             'polishing',
-            this.#finalPolish(context, polishEngine, request, signal),
+            this.#finalPolish(run, polishEngine, request, signal),
+            run.abort,
           )
           this.#polishRate.observe(result.metrics)
           polishMs = result.durationMs
-          if (this.#runId !== runId) return
+          if (run.ended) return
 
           // The hallucination guard (PLAN §7.4): a wild length change means the
           // model did something other than edit. Keep the raw transcript.
@@ -813,7 +878,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
             polishedText = null
           }
         } catch (error) {
-          if (this.#runId !== runId) return
+          if (run.ended) return
           polishMs = context.latency.elapsed() - polishStarted
           context.latency.mark('polish', 'failed')
           // A polish failure must not lose the transcript (PLAN §7.4).
@@ -823,7 +888,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       }
     }
 
-    if (this.#runId !== runId) return
+    if (run.ended) return
 
     // Applied to whichever text is about to be inserted, not just the polished
     // one: "ok." is two words, so it skips polishing entirely (POLISH
@@ -887,7 +952,9 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       snippetExpansions: expansion.expansions,
       wordsCleaned: wordsRemovedByPolish(rawText, polishedText),
     }
-    this.emit('final', { raw: rawText, text: finalText })
+    // The Bar's live caption belongs to the newest take; an earlier take's
+    // text would settle into the wrong words.
+    if (run.turn === this.#lastTurn) this.emit('final', { raw: rawText, text: finalText })
 
     // -- insert ------------------------------------------------------------
     // The frontmost app was read at hotkey-down and never again, so a ⌘-Tab
@@ -897,6 +964,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     const switched = this.#switchedApp(context)
     if (switched !== null) {
       this.#undelivered(
+        run,
         record(),
         fixes,
         finalText,
@@ -906,8 +974,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       return
     }
 
-    this.#phase = 'inserting'
-    this.#deps.machine.startInserting()
+    run.phase = 'inserting'
+    this.#render()
 
     let injection: InjectionResult
     try {
@@ -917,10 +985,12 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         'inserting',
         // Spaced only here, so the history row keeps the sentence as said.
         Promise.resolve(this.#deps.injector.insert(padForCursor(finalText, context.textBefore))),
+        run.abort,
       )
     } catch (error) {
-      if (this.#runId !== runId) return
+      if (run.ended) return
       this.#undelivered(
+        run,
         record(),
         fixes,
         finalText,
@@ -930,11 +1000,12 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       return
     }
 
-    if (this.#runId !== runId) return
+    if (run.ended) return
     if (!injection.ok) {
       const code: DictationErrorCode =
         injection.reason === 'secure-input' ? 'secure-input' : 'insert-failed'
       this.#undelivered(
+        run,
         record(),
         fixes,
         finalText,
@@ -949,16 +1020,12 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     const saved = record()
     this.#persist(saved, fixes)
 
-    this.#releaseWork()
-    this.#abort = null
-    this.#dropContext()
-    this.#phase = 'idle'
-    this.#handsFree = false
-    this.#finishing = false
-    this.#deps.machine.finishInserted(
-      finalText.length,
-      injection.method === 'accessibility' ? 'accessibility' : 'paste',
-    )
+    this.#endRun(run, { landed: true })
+    this.#show({
+      kind: 'inserted',
+      charCount: finalText.length,
+      method: injection.method === 'accessibility' ? 'accessibility' : 'paste',
+    })
     this.emit('completed', { ...saved, id: '' })
   }
 
@@ -975,30 +1042,31 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    * selection alone.
    */
   async #finishCommand(
-    context: UtteranceContext,
-    runId: number,
+    run: Run,
     instruction: string,
     sttMs: number,
     durationMs: number,
   ): Promise<void> {
+    const context = run.context
     const selection = context.selection
     if (!selection) {
-      this.#fail('unknown', 'The selection went away.')
+      this.#failRun(run, 'unknown', 'The selection went away.')
       return
     }
 
     const polishEngine = this.#deps.polish()
     const status = polishEngine?.status()
-    if (!polishEngine || !this.#canUsePolish(polishEngine)) {
-      this.#fail(
+    if (!polishEngine || !this.#canUsePolish(run, polishEngine)) {
+      this.#failRun(
+        run,
         'polish-failed',
         'Editing a selection needs a polishing model — pick one in the Hub.',
       )
       return
     }
 
-    this.#phase = 'polishing'
-    this.#deps.machine.startProcessing('polishing', true)
+    run.phase = 'polishing'
+    this.#render()
     const polishModelId = context.settings.polishModelId ?? status?.modelId ?? null
 
     let edited: string
@@ -1009,14 +1077,13 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         selection,
         language: context.settings.language,
       })
-      const abort = this.#abort ?? new AbortController()
-      this.#abort = abort
+      const abort = run.abort
       const maxTokens = maxCommandOutputTokens(selection)
       const result = await this.#withTimeout(
         this.#polishBudget(polishEngine, maxTokens),
         'polishing',
         this.#finalPolish(
-          context,
+          run,
           polishEngine,
           {
             systemPrompt: prompt.systemPrompt,
@@ -1026,13 +1093,15 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
           },
           abort.signal,
         ),
+        abort,
       )
       this.#polishRate.observe(result.metrics)
       polishMs = result.durationMs
-      if (this.#runId !== runId) return
+      if (run.ended) return
 
       if (result.truncated) {
-        this.#fail(
+        this.#failRun(
+          run,
           'polish-failed',
           'The edit came back incomplete — your selection is untouched. Try a shorter selection.',
         )
@@ -1040,25 +1109,38 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       }
       const verdict = checkCommandOutput(result.text)
       if (!verdict.ok) {
-        this.#fail('polish-failed', 'The model returned nothing — your selection is untouched.')
+        this.#failRun(
+          run,
+          'polish-failed',
+          'The model returned nothing — your selection is untouched.',
+        )
         return
       }
       edited = result.text.trim()
     } catch (error) {
-      if (this.#runId !== runId) return
-      this.#fail(
+      if (run.ended) return
+      this.#failRun(
+        run,
         error instanceof StageTimeoutError ? 'timeout' : 'polish-failed',
         describe(error, 'Could not edit the selection'),
       )
       return
     }
-    if (this.#runId !== runId) return
+    if (run.ended) return
+
+    // Never behind another take — command mode needs an empty queue at the
+    // press — but a take pressed meanwhile may be; it waits on this one.
+    if (run.waitFor) {
+      await run.waitFor
+      if (run.ended) return
+    }
 
     // A selection in another app is not the one the instruction was about:
     // replacing it would edit text the user never pointed at.
     const switched = this.#switchedApp(context)
     if (switched !== null) {
       this.#failWithClipboard(
+        run,
         edited,
         'insert-failed',
         `You switched to ${switched}, so the selection was left alone.`,
@@ -1066,8 +1148,8 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       return
     }
 
-    this.#phase = 'inserting'
-    this.#deps.machine.startInserting()
+    run.phase = 'inserting'
+    this.#render()
 
     let injection: InjectionResult
     try {
@@ -1076,19 +1158,22 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
         TIMEOUTS.insertMs,
         'inserting',
         Promise.resolve(this.#deps.injector.insert(edited)),
+        run.abort,
       )
     } catch (error) {
-      if (this.#runId !== runId) return
+      if (run.ended) return
       this.#failWithClipboard(
+        run,
         edited,
         error instanceof StageTimeoutError ? 'timeout' : 'insert-failed',
         describe(error, 'Could not replace the selection'),
       )
       return
     }
-    if (this.#runId !== runId) return
+    if (run.ended) return
     if (!injection.ok) {
       this.#failWithClipboard(
+        run,
         edited,
         injection.reason === 'secure-input' ? 'secure-input' : 'insert-failed',
         injection.error ?? 'Could not replace the selection',
@@ -1118,16 +1203,12 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       this.#log.error('could not persist the history row:', error)
     }
 
-    this.#releaseWork()
-    this.#abort = null
-    this.#dropContext()
-    this.#phase = 'idle'
-    this.#handsFree = false
-    this.#finishing = false
-    this.#deps.machine.finishInserted(
-      edited.length,
-      injection.method === 'accessibility' ? 'accessibility' : 'paste',
-    )
+    this.#endRun(run, { landed: true })
+    this.#show({
+      kind: 'inserted',
+      charCount: edited.length,
+      method: injection.method === 'accessibility' ? 'accessibility' : 'paste',
+    })
     this.emit('completed', { ...record, id: '' })
   }
 
@@ -1254,21 +1335,22 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     })
   }
 
-  #preparePolish(context: UtteranceContext): void {
-    this.#prepareAbort?.abort()
-    this.#releasePolish?.()
-    this.#releasePolish = null
-    this.#preparedEngine = null
+  #preparePolish(run: Run): void {
+    const context = run.context
+    run.prepareAbort?.abort()
+    run.releasePolish?.()
+    run.releasePolish = null
+    run.preparedEngine = null
     const engine = this.#deps.polish()
     const request = this.#polishRequest(context, '')
     if (!engine?.prepare || !request || !canPolish(engine.status())) return
-    this.#preparedEngine = engine
-    this.#releasePolish = engine.hold?.() ?? null
+    run.preparedEngine = engine
+    run.releasePolish = engine.hold?.() ?? null
     const abort = new AbortController()
-    this.#prepareAbort = abort
+    run.prepareAbort = abort
     const signal = AbortSignal.any([
       abort.signal,
-      this.#abort!.signal,
+      run.abort.signal,
       AbortSignal.timeout(TIMEOUTS.polishMs),
     ])
     void engine
@@ -1278,10 +1360,10 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
       })
   }
 
-  #canUsePolish(engine: PolishEngine): boolean {
+  #canUsePolish(run: Run, engine: PolishEngine): boolean {
     return (
       canPolish(engine.status()) ||
-      (engine === this.#preparedEngine && engine.status().state === 'loading')
+      (engine === run.preparedEngine && engine.status().state === 'loading')
     )
   }
 
@@ -1304,13 +1386,9 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     })
   }
 
-  async #finalPolish(
-    context: UtteranceContext,
-    engine: PolishEngine,
-    request: PolishRequest,
-    signal: AbortSignal,
-  ) {
-    const candidate = this.#speculation.take(engine, request)
+  async #finalPolish(run: Run, engine: PolishEngine, request: PolishRequest, signal: AbortSignal) {
+    const context = run.context
+    const candidate = run.speculation.take(engine, request)
     if (candidate) {
       const result = await candidate
       signal.throwIfAborted()
@@ -1323,15 +1401,15 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     return engine.polish({ ...request, signal, onTiming: context.latency.observer('polish') })
   }
 
-  #releaseWork(): void {
-    this.#prepareAbort?.abort()
-    this.#prepareAbort = null
-    this.#preparedEngine = null
-    this.#releasePolish?.()
-    this.#releasePolish = null
-    this.#speculation.cancel()
-    if (this.#incremental instanceof StreamingTranscriber) this.#incremental.cancel()
-    this.#incremental = null
+  #releaseWork(run: Run): void {
+    run.prepareAbort?.abort()
+    run.prepareAbort = null
+    run.preparedEngine = null
+    run.releasePolish?.()
+    run.releasePolish = null
+    run.speculation.cancel()
+    if (run.incremental instanceof StreamingTranscriber) run.incremental.cancel()
+    run.incremental = null
   }
 
   /**
@@ -1522,21 +1600,22 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   }
 
   /**
-   * Race a stage against its timeout, aborting `abort` when it fires — by
-   * default the current dictation's controller, so the engine's in-flight
-   * request is cancelled rather than left to finish into a void. Work that is
-   * not the live dictation's passes its own.
+   * Race a stage against its timeout, aborting `abort` when it fires, so the
+   * engine's in-flight request is cancelled rather than left to finish into a
+   * void. Every caller
+   * passes the controller of the work it is timing: a take's own, or a
+   * repolish's or recovery's, so one timing out never aborts another.
    */
   async #withTimeout<T>(
     ms: number,
     stage: string,
     work: Promise<T>,
-    abort: AbortController | null = this.#abort,
+    abort: AbortController,
   ): Promise<T> {
     let timer: NodeJS.Timeout | undefined
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        abort?.abort()
+        abort.abort()
         reject(new StageTimeoutError(stage, Math.round(ms)))
         // A stage that timed out may have left its engine hung, or busy with
         // work nobody is waiting for; let the engine decide whether to restart.
@@ -1561,32 +1640,93 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
   }
 
   /** Watchdog for the listening phase, which has no promise to race. */
-  #armStage(ms: number, stage: string): void {
-    this.#clearStage()
-    // The timer belongs to the run that armed it: a late fire after that run
-    // ended must not finish or fail whichever dictation came next.
-    const armedFor = this.#context
-    this.#stageTimer = setTimeout(() => {
-      if (this.#context !== armedFor) return
+  #armStage(run: Run, ms: number, stage: string): void {
+    this.#clearStage(run)
+    // The timer belongs to its run: a late fire after that run ended must not
+    // finish or fail whichever take came next.
+    run.stageTimer = setTimeout(() => {
+      if (run.ended) return
       this.#log.warn(`${stage} exceeded ${ms} ms; finalising`)
-      if (this.#phase === 'listening') void this.#finish()
-      else this.#fail('timeout', 'That took too long — try again')
+      if (run.phase === 'listening') void this.#finish(run)
+      else this.#failRun(run, 'timeout', 'That took too long — try again')
     }, ms)
-    this.#stageTimer.unref?.()
+    run.stageTimer.unref?.()
   }
 
-  #clearStage(): void {
-    if (this.#stageTimer) clearTimeout(this.#stageTimer)
-    this.#stageTimer = null
+  #clearStage(run: Run): void {
+    if (run.stageTimer) clearTimeout(run.stageTimer)
+    run.stageTimer = null
+  }
+
+  // -- what the pill shows ---------------------------------------------------
+
+  /**
+   * The event the pill should show for the takes in flight, or `null` when
+   * there are none. The take being recorded always owns the pill; with none,
+   * it is the take that pastes next. The rest are a count beside it, and a
+   * held failure a mark on it.
+   */
+  #view(): DictationEvent | null {
+    const pending = this.#queue.length
+    const marks = (queued: number): { queued?: number; queueFailed?: true } => ({
+      ...(queued > 0 ? { queued } : {}),
+      ...(this.#held ? { queueFailed: true as const } : {}),
+    })
+    const capture = this.#capture
+    if (capture) {
+      return {
+        state: 'listening',
+        handsFree: capture.handsFree,
+        level: 0,
+        command: capture.context.mode === 'command',
+        ...marks(pending),
+      }
+    }
+    const head = this.#queue[0]
+    if (!head) return null
+    if (head.phase === 'inserting') return { state: 'inserting', ...marks(pending - 1) }
+    return {
+      state: 'processing',
+      stage: head.phase === 'polishing' ? 'polishing' : 'transcribing',
+      command: head.context.mode === 'command',
+      ...marks(pending - 1),
+    }
+  }
+
+  /** Bring the machine up to date with {@link #view}, if it is not already. */
+  #render(): void {
+    const next = this.#view()
+    if (!next || sameEvent(this.#deps.machine.getState(), next)) return
+    this.#deps.machine.dispatch(next)
   }
 
   /**
-   * The single exit for every failure path.
-   *
-   * Emits a typed error event and returns to idle, unconditionally. If you are
-   * adding a `catch` to this file and it does not end here, the state machine
-   * has a dead end.
+   * A take has just ended — `inserted`, failed, or let go quietly. While
+   * others are still in flight the pill moves on to them, and a failure is
+   * held for later; once none are, the last word is the ✓ — or, if anything
+   * failed along the way, the latest failure in its place.
    */
+  #show(
+    outcome:
+      | { kind: 'inserted'; charCount: number; method: 'paste' | 'accessibility' }
+      | { kind: 'error'; code: DictationErrorCode; message: string }
+      | { kind: 'quiet' },
+  ): void {
+    if (outcome.kind === 'error') this.#held = { code: outcome.code, message: outcome.message }
+    if (this.#capture || this.#queue.length > 0) {
+      this.#render()
+      return
+    }
+    const held = this.#held
+    this.#held = null
+    if (held) this.#deps.machine.fail(held.code, held.message)
+    else if (outcome.kind === 'inserted')
+      this.#deps.machine.finishInserted(outcome.charCount, outcome.method)
+    else this.#deps.machine.reset()
+  }
+
+  // -- ending a take ---------------------------------------------------------
+
   /**
    * Nothing was said.
    *
@@ -1596,41 +1736,88 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    * "Didn't catch that" a fraction of a second before hands-free latches. The
    * user did nothing wrong and there is nothing to fix, so the pill just closes.
    */
-  #noSpeech(quiet: boolean): void {
+  #noSpeech(run: Run, quiet: boolean): void {
     if (!quiet) {
-      this.#fail('no-speech', 'Didn’t catch that')
+      this.#failRun(run, 'no-speech', 'Didn’t catch that')
       return
     }
     this.#log.debug('no speech, but the press could be half a double-tap — closing quietly')
-    this.#teardown()
-    this.#deps.machine.reset()
+    this.#endRun(run)
+    this.#show({ kind: 'quiet' })
   }
 
   /**
-   * Return to rest without announcing anything.
+   * Release everything a take holds, and let the takes behind it go on.
    *
-   * Shared by the error path and the quiet no-speech path so the two can never
-   * drift: whichever way an utterance ends, the same state is released.
+   * Every end comes through here — landed, failed, cancelled, heard nothing —
+   * so none of them can forget to settle its turn: a take that never settled
+   * would hold every later paste back for good. The journal's spool goes with
+   * it; only a process that died mid-dictation leaves one behind.
    */
-  #teardown(): void {
-    this.#runId += 1
-    this.#abort?.abort()
-    this.#releaseWork()
-    this.#abort = null
-    this.#clearStage()
-    this.#buffer.clear()
-    this.#dropContext()
-    this.#handsFree = false
-    this.#finishing = false
-    this.#phase = 'idle'
-    this.#deps.audio.stop()
-    // If the user is still holding Space from Ctrl+Space, do not keep swallowing
-    // Space key-ups (that sticks the key in other apps).
+  #endRun(run: Run, options: { landed?: boolean } = {}): void {
+    if (run.ended) return
+    run.ended = true
+    if (!options.landed) run.abort.abort()
+    this.#releaseWork(run)
+    this.#clearStage(run)
+    run.buffer.clear()
+    try {
+      run.context.journal?.discard()
+    } catch {
+      /* the journal must never be the failure */
+    }
+    const index = this.#queue.indexOf(run)
+    if (index >= 0) this.#queue.splice(index, 1)
+    if (this.#capture === run) {
+      this.#capture = null
+      this.#deps.audio.stop()
+      // If the user is still holding Space from Ctrl+Space, do not keep
+      // swallowing Space key-ups (that sticks the key in other apps).
+      this.#releaseLatch()
+    }
+    run.settle()
+  }
+
+  #releaseLatch(): void {
     try {
       this.#deps.releaseHotkeyLatch?.()
     } catch {
       /* ignore */
     }
+  }
+
+  #recordFailure(stage: Phase, engine: string | null, code: DictationErrorCode, message: string) {
+    this.#log.warn(`failed: ${code} — ${message}`)
+    try {
+      this.#deps.recordFailure?.({ ts: Date.now(), stage, code, engine, detail: message })
+    } catch {
+      /* the failure log must never be the second failure */
+    }
+  }
+
+  /**
+   * The single exit for every failure path of a take.
+   *
+   * Ends the take and says so — now, or once the other takes in flight have
+   * settled. If you are adding a `catch` to this file and it does not end
+   * here, the state machine has a dead end.
+   */
+  #failRun(run: Run, code: DictationErrorCode, message: string): void {
+    const engine =
+      run.phase === 'polishing'
+        ? (this.#deps.polish()?.id ?? null)
+        : (run.context.sttEngine.id ?? null)
+    this.#recordFailure(run.phase, engine, code, message)
+    this.#endRun(run)
+    this.#show({ kind: 'error', code, message })
+  }
+
+  /** A press refused before it became a take: nothing to end, only to say. */
+  #refuse(code: DictationErrorCode, message: string): void {
+    this.#recordFailure('idle', this.#deps.stt()?.id ?? null, code, message)
+    this.#releaseLatch()
+    this.#deps.audio.stop()
+    this.#show({ kind: 'error', code, message })
   }
 
   #openJournal(context: UtteranceContext): JournalEntry | null {
@@ -1649,47 +1836,18 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     }
   }
 
-  /**
-   * Every handled end of a dictation comes through here: landed, rescued,
-   * cancelled, heard nothing. The journal's spool goes with the context —
-   * only a process that died mid-dictation leaves one behind.
-   */
-  #dropContext(): void {
-    try {
-      this.#context?.journal?.discard()
-    } catch {
-      /* the journal must never be the failure */
-    }
-    this.#context = null
-  }
-
-  #fail(code: DictationErrorCode, message: string): void {
-    this.#log.warn(`failed: ${code} — ${message}`)
-    const stage = this.#phase
-    const engine =
-      stage === 'polishing'
-        ? (this.#deps.polish()?.id ?? null)
-        : (this.#context?.sttEngine.id ?? this.#deps.stt()?.id ?? null)
-    try {
-      this.#deps.recordFailure?.({ ts: Date.now(), stage, code, engine, detail: message })
-    } catch {
-      /* the failure log must never be the second failure */
-    }
-    this.#teardown()
-    this.#deps.machine.fail(code, message)
-  }
-
   // -- keeping the user's words when something fails ------------------------
 
   /**
    * Fail, but keep the utterance's audio and any text first. Every failure
-   * after the user has spoken should come through here rather than `#fail`:
-   * the buffer is cleared on the way out, and this is the last moment the
-   * words exist.
+   * after the user has spoken should come through here rather than
+   * `#failRun`: the buffer is cleared on the way out, and this is the last
+   * moment the words exist.
    */
-  #failKeeping(context: UtteranceContext, code: DictationErrorCode, message: string): void {
-    const kept = this.#rescue(context, context.pcm, code, message)
-    this.#fail(
+  #failKeeping(run: Run, code: DictationErrorCode, message: string): void {
+    const kept = this.#rescue(run.context, run.context.pcm, code, message)
+    this.#failRun(
+      run,
       code,
       kept ? `${message} Your recording is saved — open History to transcribe it again.` : message,
     )
@@ -1701,6 +1859,7 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    * on the clipboard so one keystroke puts it where they want it.
    */
   #undelivered(
+    run: Run,
     record: Omit<DictationRecord, 'id'>,
     fixes: InsightsFixes,
     text: string,
@@ -1708,17 +1867,21 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
     message: string,
   ): void {
     this.#persist(record, fixes)
-    this.#failWithClipboard(text, code, message)
+    this.#failWithClipboard(run, text, code, message)
   }
 
-  #failWithClipboard(text: string, code: DictationErrorCode, message: string): void {
+  #failWithClipboard(run: Run, text: string, code: DictationErrorCode, message: string): void {
     let copied = false
     try {
       copied = this.#deps.injector.keepOnClipboard?.(text) ?? false
     } catch (error) {
       this.#log.warn('could not leave the text on the clipboard:', error)
     }
-    this.#fail(code, copied ? `${message} It’s on your clipboard — press ${PASTE_KEYS}.` : message)
+    this.#failRun(
+      run,
+      code,
+      copied ? `${message} It’s on your clipboard — press ${PASTE_KEYS}.` : message,
+    )
   }
 
   #persist(record: Omit<DictationRecord, 'id'>, fixes: InsightsFixes): void {
@@ -1736,13 +1899,14 @@ export class DictationOrchestrator extends EventEmitter<OrchestratorEvents> {
    * throw away minutes of hands-free speech; and anything already past
    * listening (a quit or pause mid-pipeline) was never the user's choice.
    */
-  #rescueOnCancel(context: UtteranceContext): void {
-    if (this.#phase === 'listening') {
-      const samples = this.#buffer.sampleCount
+  #rescueOnCancel(run: Run): void {
+    const context = run.context
+    if (run.phase === 'listening') {
+      const samples = run.buffer.sampleCount
       if ((samples * 1000) / AUDIO.sampleRate < RESCUE_ON_CANCEL_MS) return
       this.#rescue(
         context,
-        this.#buffer.snapshot(0, samples),
+        run.buffer.snapshot(0, samples),
         'cancelled',
         'Discarded before it finished.',
       )
@@ -1844,6 +2008,61 @@ interface UtteranceContext {
   journal: JournalEntry | null
   /** The best text so far: raw after STT, final once it is ready to insert. */
   text: string | null
+}
+
+/**
+ * One take: everything that belongs to a single press, from the mic opening to
+ * the paste. Takes overlap — one recording while earlier ones transcribe,
+ * polish and wait their turn — so nothing here may live on the orchestrator.
+ */
+interface Run {
+  readonly id: number
+  readonly context: UtteranceContext
+  /** Aborts this take's engine requests, and only this take's. */
+  readonly abort: AbortController
+  readonly buffer: UtteranceBuffer
+  readonly silence: SilenceTracker
+  phase: Exclude<Phase, 'idle'>
+  handsFree: boolean
+  /** Guards against a second `finish()` from a racing hotkey-up + auto-finalise. */
+  finishing: boolean
+  /**
+   * Set once the take has ended, any way at all. `#finish` re-checks it after
+   * every `await`: a take cancelled or timed out meanwhile must not go on.
+   */
+  ended: boolean
+  incremental: IncrementalTranscriber | StreamingTranscriber | null
+  stageTimer: NodeJS.Timeout | null
+  readonly speculation: SpeculativePolisher
+  prepareAbort: AbortController | null
+  preparedEngine: PolishEngine | null
+  releasePolish: (() => void) | null
+  /**
+   * The turn of the take pressed just before this one, when that was still in
+   * flight at the press; `null` when nothing was. This take pastes only once
+   * it resolves.
+   */
+  readonly waitFor: Promise<void> | null
+  /** Resolves once this take and every take pressed before it have settled. */
+  readonly turn: Promise<void>
+  /** Marks this take settled. Called exactly once, by `#endRun`. */
+  readonly settle: () => void
+}
+
+/**
+ * How many takes may be past listening at once before a press is refused.
+ * Past this the takes are not keeping up with the speaker, and a fourth would
+ * only queue behind whatever has stalled.
+ */
+const MAX_PENDING_TAKES = 3
+
+/** Whether two events would draw the same pill — keys in any order. */
+function sameEvent(a: DictationEvent, b: DictationEvent): boolean {
+  const left = a as Record<string, unknown>
+  const right = b as Record<string, unknown>
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)])
+  for (const key of keys) if (left[key] !== right[key]) return false
+  return true
 }
 
 /**

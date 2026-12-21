@@ -24,13 +24,21 @@ import { DictationEventSchema, type DictationEvent, type DictationState } from '
  * `listening` and `processing` allow self-transitions because both carry
  * sub-state that legitimately changes in place: a hands-free latch mid-utterance
  * for the former, and the transcribing → polishing hand-off for the latter.
- * `idle` and `inserting` do not — a repeat there is a bug worth surfacing.
+ * Both also carry the queue marks, as does `inserting`, which repeats only for
+ * those: a take landing while later ones are still on their way.
+ *
+ * Takes overlap (orchestrator.ts), so the machine shows one at a time and the
+ * rest as marks. That is what the backward edges are for: a new press while an
+ * earlier take is processing or pasting (→ `listening`), a recording that ends
+ * while an earlier take is pasting (`listening` → `inserting`), and an earlier
+ * take landing with a later one still processing (`inserting` → `processing`).
+ * `inserted` stays the end of the line: it is sent only once every take has.
  */
 const ALLOWED_TRANSITIONS: Record<DictationState, ReadonlySet<DictationEvent['state']>> = {
   idle: new Set(['listening', 'error']),
-  listening: new Set(['listening', 'processing', 'idle', 'error']),
-  processing: new Set(['processing', 'inserting', 'idle', 'error']),
-  inserting: new Set(['inserted', 'idle', 'error']),
+  listening: new Set(['listening', 'processing', 'inserting', 'idle', 'error']),
+  processing: new Set(['processing', 'inserting', 'listening', 'idle', 'error']),
+  inserting: new Set(['inserting', 'processing', 'listening', 'inserted', 'idle', 'error']),
 }
 
 /** Which resting state an event leaves the machine in. */

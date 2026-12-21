@@ -9,6 +9,7 @@ import {
   describeCluster,
   describeNub,
   describePill,
+  describeQueue,
   formatElapsed,
   holdMsFor,
   HOVER_ZONE,
@@ -743,5 +744,60 @@ describe('describeNub', () => {
     expect(describeNub(listening, false, true).recording).toBe(true)
     expect(describeNub(listening).recording).toBe(false)
     expect(describeNub({ state: 'idle' }, false, true).recording).toBe(true)
+  })
+})
+
+describe('describeQueue — takes in flight besides the one shown', () => {
+  it('is absent for a lone dictation, so its pill is unchanged', () => {
+    expect(describeQueue({ state: 'listening', handsFree: false, level: 0, command: false })).toBe(
+      null,
+    )
+    expect(describePill({ state: 'processing', stage: 'polishing', command: false }).queue).toBe(
+      null,
+    )
+  })
+
+  it('counts the waiting takes and marks a failed one', () => {
+    const listening: DictationEvent = {
+      state: 'listening',
+      handsFree: false,
+      level: 0,
+      command: false,
+      queued: 2,
+    }
+    expect(describeQueue(listening)).toEqual({ count: 2, failed: false })
+    expect(describeQueue({ state: 'inserting', queueFailed: true })).toEqual({
+      count: 0,
+      failed: true,
+    })
+  })
+
+  it('rides along on the listening pill without taking its badge or timer', () => {
+    const visual = describePill({
+      state: 'listening',
+      handsFree: true,
+      level: 0,
+      command: false,
+      queued: 1,
+    })
+    expect(visual.badge).toBe('handsFree')
+    expect(visual.timer).toBe(true)
+    expect(visual.queue).toEqual({ count: 1, failed: false })
+    expect(visual.ariaLabel).toBe('Listening, hands-free mode — 1 more dictation on the way')
+  })
+
+  it('never marks the momentary states', () => {
+    expect(describeQueue({ state: 'inserted', charCount: 3, method: 'paste' })).toBe(null)
+    expect(describeQueue({ state: 'error', code: 'timeout', message: 'Too long' })).toBe(null)
+  })
+
+  it('sits outside the orb, clear of its hover growth', () => {
+    expect(NUB.queue.x).toBeGreaterThan(NUB.activeRadius + NUB.hoverGrowth)
+    expect(
+      describeNub({ state: 'processing', stage: 'transcribing', command: false, queued: 1 }).queue,
+    ).toEqual({
+      count: 1,
+      failed: false,
+    })
   })
 })

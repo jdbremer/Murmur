@@ -217,7 +217,9 @@ export function registerIpcHandlers(context: IpcContext): MainIpc {
   ipc.handle('dictation.cancel', () => {
     // Esc from the Bar is a deliberate user action, so the pill just closes
     // rather than flashing an error at someone who meant to stop (PLAN §2.1).
-    orchestrator.cancel()
+    // It cancels what the pill shows: the take being recorded when there is
+    // one — earlier takes still on their way paste — and otherwise all of them.
+    orchestrator.cancel({ scope: orchestrator.phase === 'listening' ? 'capture' : 'all' })
   })
   ipc.handle('dictation.startHandsFree', () => {
     orchestrator.startHandsFree()

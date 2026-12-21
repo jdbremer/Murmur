@@ -136,7 +136,7 @@ Ordered so each phase is shippable on its own.
 closes 1, 2, 5, 9, 13 and 14 as "recoverable". Also:
 
 - Repolish gets its own AbortController (7).
-- A busy press plays a refusal cue now; queued capture comes later with run contexts (8).
+- A busy press plays a refusal cue now; queued capture comes later with run contexts (8) — done 2026-12-14, see the status note under the fix plan.
 - An empty partial is "nothing said", not a failure (3).
 - ONNX same-model short-circuit, and defer STT reloads until idle (4).
 - Retry once after an engine restart (5).
@@ -212,11 +212,32 @@ lifecycle, and coordinate with the streaming-STT session, which is changing
 >   `userData/utterances/` as 16-bit PCM and discards it on any handled end. A spool left by a
 >   process that died becomes a rescue at the next launch. The crash gap noted under Phase 1 is
 >   closed.
-> - **Run contexts: partly done.** Stage timers are now scoped to the run that armed them, and
->   Repolish was already isolated in Phase 1. _Queued capture while busy_ (8) is **not** done. It
->   changes what the pill shows (listening for one take while another is still processing) and when
->   a paste may land, so it is a product decision as much as a refactor. It also rewrites the same
->   `#finish` and Bar state the streaming-STT branch is changing. Do it after that branch merges.
+> - **Run contexts: done (2026-12-14, `claude/queued-capture`, after the streaming-STT merge).**
+>   Everything a press owns lives on a per-take `Run` in `orchestrator.ts`: controller, buffer,
+>   silence tracker, phase, transcriber, speculation and prepare, stage timer, journal entry, and a
+>   `turn` promise. The orchestrator holds at most one capturing take plus a queue of up to three
+>   past listening (`MAX_PENDING_TAKES`; a fourth press is refused with the busy shake).
+>   Queued capture while busy (8) is done:
+>   - **Pastes land in press order.** A take awaits the `turn` of the take pressed before it, which
+>     resolves only once that take and everything before it has pasted, failed or been cancelled.
+>     **If an earlier take fails, later takes still paste**; its words are rescued as before. The
+>     wait sits after transcription and before polish: the model has one slot, so polishing
+>     alongside an earlier take would only queue in the gate with this take's polish timeout
+>     already running. Capture and transcription overlap; polish and paste are serial. A
+>     queued take reads the cursor again at its turn, so casing and spacing see the earlier paste.
+>     A take pressed behind others never enters command mode: its selection would be stale.
+>   - **The pill** shows the take being recorded; with none, the take that pastes next. The others
+>     are `queued` / `queueFailed` marks on `listening`, `processing` and `inserting` (left out at
+>     zero, so a lone dictation's events are unchanged): dots at the trailing edge, a red dot for a
+>     failure. A failure while others are in flight is held and shown in place of the ✓ once all
+>     have settled (the latest wins). The state machine gained `processing`/`inserting` →
+>     `listening`, `listening` → `inserting`, `inserting` → `processing` and `inserting` →
+>     `inserting`. `inserted` is sent once, for the last take. The live caption's `final` is sent
+>     only for the newest take.
+>   - **Esc and the cancel chord discard only the take being recorded**; earlier takes still paste.
+>     The Bar's own Esc/cancel does the same while listening and cancels everything otherwise.
+>     Tray pause and quit cancel every take, each rescued.
+>   - Not yet watched in the real Bar, nor felt with two real holds back to back.
 
 ## Tests to add, in order of what they would have caught
 

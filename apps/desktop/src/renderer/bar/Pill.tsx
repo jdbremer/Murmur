@@ -14,6 +14,7 @@ import {
   PILL_LOOKS,
   RIBBON,
   type PillVisual,
+  type QueueMark,
 } from './visual'
 
 /**
@@ -165,6 +166,8 @@ export function Capsule({
           <Glyph kind="pen" on={visual.badge === 'command'} colour={PILL_COLOR.command} />
         </span>
 
+        <QueueDots queue={visual.queue} className="pill-queue" />
+
         <span
           ref={timerRef}
           aria-hidden="true"
@@ -256,6 +259,36 @@ const GLYPH_PATHS: Record<GlyphKind, React.ReactNode> = {
       <path d="M12 7.6v5.2M12 16.3h.01" />
     </>
   ),
+}
+
+/**
+ * The other takes in flight, as dots (visual.ts `describeQueue`), shared with
+ * the corner orb. Always mounted, so a dot fades in and out rather than
+ * popping; at most three, because no more than three takes may wait.
+ */
+export function QueueDots({
+  queue,
+  className,
+  style,
+}: {
+  queue: QueueMark | null
+  className: string
+  style?: React.CSSProperties
+}): React.JSX.Element {
+  const count = Math.min(3, queue?.count ?? 0)
+  return (
+    <span
+      aria-hidden="true"
+      className={`queue-dots ${className}`}
+      data-on={queue ? 'true' : undefined}
+      style={style}
+    >
+      {[0, 1, 2].map((index) => (
+        <span key={index} className="queue-dot" data-on={index < count ? 'true' : undefined} />
+      ))}
+      <span className="queue-dot" data-failed="true" data-on={queue?.failed ? 'true' : undefined} />
+    </span>
+  )
 }
 
 /** One of the pill's glyphs, shared with the corner orb. */
@@ -716,7 +749,7 @@ class PillEngine {
     const t = this.#reduced ? 0 : now / 1000
     // A badge or a timer takes the capsule's ends, so the waves and the
     // thread draw in from them rather than running underneath.
-    const crowded = this.#visual.badge !== null || this.#visual.timer
+    const crowded = this.#visual.badge !== null || this.#visual.timer || this.#visual.queue !== null
     const inset = crowded ? RIBBON.crowdedInset : RIBBON.inset
     const threadHalf = crowded ? RIBBON.crowdedThreadHalf : RIBBON.threadHalf
 

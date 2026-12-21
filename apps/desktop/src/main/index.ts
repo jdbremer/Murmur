@@ -555,7 +555,8 @@ async function bootstrap(): Promise<void> {
       isHandsFree: () => orchestrator.handsFree,
       isListening: () => orchestrator.phase === 'listening',
       cancelChord: () => {
-        if (orchestrator.phase === 'listening' && !orchestrator.handsFree) orchestrator.cancel()
+        if (orchestrator.phase === 'listening' && !orchestrator.handsFree)
+          orchestrator.cancel({ scope: 'capture' })
       },
     },
   })
@@ -786,8 +787,9 @@ async function bootstrap(): Promise<void> {
     applyBarVisibility(settings.get(), event, settles)
   })
 
-  // Esc cancels while listening, and only while listening (PLAN §2.1).
-  const escape = new EscapeCancel({ cancel: () => orchestrator.cancel() })
+  // Esc cancels while listening, and only while listening (PLAN §2.1) — and
+  // only the take being recorded: earlier takes still on their way paste.
+  const escape = new EscapeCancel({ cancel: () => orchestrator.cancel({ scope: 'capture' }) })
   machine.on('state', (next) => {
     if (next === 'listening') escape.arm()
     else escape.disarm()

@@ -507,6 +507,89 @@ body {
   }
 }
 
+/*
+ * Other takes in flight (visual.ts describeQueue): a dot per take still on its
+ * way, breathing in turn while it works, and a red one for a take that failed.
+ * At the trailing edge, where nothing else sits — except the hands-free timer,
+ * which keeps the edge and puts the dots beside it.
+ */
+.queue-dots {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+
+.queue-dots[data-on='true'] {
+  opacity: 1;
+}
+
+.queue-dot {
+  display: none;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--pill-ink-soft, rgba(255, 255, 255, 0.62));
+}
+
+.queue-dot[data-on='true'] {
+  display: block;
+  animation: queue-breathe 1.2s ease-in-out infinite;
+}
+
+.queue-dot:nth-child(2)[data-on='true'] {
+  animation-delay: 0.2s;
+}
+
+.queue-dot:nth-child(3)[data-on='true'] {
+  animation-delay: 0.4s;
+}
+
+/* A failure does not breathe: it is waiting to be read, not working. */
+.queue-dot[data-failed='true'][data-on='true'] {
+  background: #ff6b5e; /* PILL_COLOR.error */
+  animation: none;
+}
+
+@keyframes queue-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .queue-dot[data-on='true'] {
+    animation: none;
+  }
+}
+
+.pill-queue {
+  right: 10px;
+  top: 50%;
+  height: 4px;
+  margin-top: -2px;
+}
+
+.pill[data-timer='true'] .pill-queue {
+  /* Beside the timer's "0:00", not under it. */
+  right: 40px;
+}
+
+/* On a black chip of its own: outside the orb it sits on the wallpaper. */
+.nub-queue {
+  padding: 0 4px;
+  border-radius: 6px;
+  background: #000000; /* PILL_COLOR.body */
+  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.16); /* PILL_COLOR.edge */
+}
+
 /* Hands-free / command mark, pinned to the leading edge. */
 .pill-badge {
   position: absolute;

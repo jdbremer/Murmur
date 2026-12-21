@@ -75,6 +75,29 @@ describe('DictationStateMachine', () => {
     expect(machine.finishInserted(3)).toBe(false)
   })
 
+  it('shows overlapping takes one at a time, moving back as well as forward', () => {
+    const machine = new DictationStateMachine(silent)
+    machine.startListening()
+    machine.startProcessing('polishing')
+    // A new press while the first take polishes: listening again, marked.
+    expect(
+      machine.dispatch({
+        state: 'listening',
+        handsFree: false,
+        level: 0,
+        command: false,
+        queued: 1,
+      }),
+    ).toBe(true)
+    // The recording ends while the first take is pasting.
+    expect(machine.dispatch({ state: 'inserting', queued: 1 })).toBe(true)
+    // The first lands; the second is still polishing.
+    expect(machine.dispatch({ state: 'processing', stage: 'polishing', command: false })).toBe(true)
+    machine.startInserting()
+    expect(machine.finishInserted(3)).toBe(true)
+    expect(machine.state).toBe('idle')
+  })
+
   it('emits state pairs only when the resting state moves', () => {
     const machine = new DictationStateMachine(silent)
     const transitions: [string, string][] = []

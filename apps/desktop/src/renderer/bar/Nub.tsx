@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import type { BarCorner, DictationEvent } from '@murmur/shared'
 
 import { LevelEnvelope, rayAngle, rayReach, rippleRise, spectrumHeight } from './level'
-import { DORMANT_OPACITY, Glyph, LIGHT_LINGER_MS } from './Pill'
+import { DORMANT_OPACITY, Glyph, LIGHT_LINGER_MS, QueueDots } from './Pill'
 import { Spring } from './spring'
 import { NUB, PILL, PILL_COLOR, PILL_IRIDESCENCE, type NubVisual } from './visual'
 
@@ -184,6 +184,12 @@ export function Nub({
           <Glyph kind="lock" on={visual.badge === 'handsFree'} colour={PILL_COLOR.handsFree} />
           <Glyph kind="pen" on={visual.badge === 'command'} colour={PILL_COLOR.command} />
         </span>
+
+        <QueueDots
+          queue={visual.queue}
+          className="nub-queue"
+          style={{ bottom: NUB.queue.y, height: NUB.queue.height, ...side(NUB.queue.x) }}
+        />
 
         <span
           aria-hidden="true"

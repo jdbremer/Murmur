@@ -358,9 +358,11 @@ export function Bar(): React.JSX.Element | null {
   const zoneRef = useRef<HTMLDivElement | null>(null)
   const interactiveRef = useRef(false)
 
-  // A press while the last dictation is still finishing is ignored by main.
-  // Before, nothing at all happened and people spoke a whole sentence into
-  // nothing. A small "not yet" head-shake says the press was heard. On
+  // A press while earlier dictations are still finishing starts a new take —
+  // unless three are already waiting (orchestrator.ts MAX_PENDING_TAKES), when
+  // main refuses it. Before, nothing at all happened and people spoke a whole
+  // sentence into nothing. A small "not yet" head-shake says the press was
+  // heard. On
   // `translate`, not `transform`, so it composes with the pill's own spring
   // rather than overriding it; skipped under reduced motion, where the
   // processing state on screen already says why.

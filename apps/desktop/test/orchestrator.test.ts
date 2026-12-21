@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AUDIO, TIMEOUTS } from '../src/main/config'
 import { DictationOrchestrator } from '../src/main/dictation/orchestrator'
+import type { DictationEvent } from '@murmur/shared'
+
+import type { InjectionResult } from '../src/main/dictation/injector'
 import type { PolishRequest } from '../src/main/engines/types'
 import { createHarness, type OrchestratorHarness } from './helpers/fakes'
 import { concat, roomTone, speechLike } from './helpers/pcm'
@@ -1058,18 +1061,6 @@ describe('keeping the user’s words when something fails', () => {
     expectSettledIdle()
   })
 
-  it('says so when a press arrives while the last dictation is still processing', async () => {
-    harness.stt.hang()
-    orchestrator.begin()
-    feed(orchestrator, utterance())
-    orchestrator.end()
-    await vi.waitFor(() => expect(orchestrator.phase).toBe('transcribing'))
-
-    orchestrator.begin()
-    expect(harness.busyPresses.count).toBe(1)
-    expect(orchestrator.phase).toBe('transcribing')
-  })
-
   it('a repolish that times out does not abort a live dictation', async () => {
     vi.useFakeTimers()
     harness.polish.polishImpl = (request) =>
@@ -1218,5 +1209,259 @@ describe('the write-ahead journal', () => {
     feed(orchestrator, speechLike(500))
     orchestrator.cancel()
     expect(counts.discarded).toBe(1)
+  })
+})
+
+describe('queued capture: a press while an earlier take is still on its way', () => {
+  /** Polishes that finish when the test says so, in whatever order it says. */
+  function heldPolishes(): { resolve(text: string): void; reject(error: Error): void }[] {
+    const pending: { resolve(text: string): void; reject(error: Error): void }[] = []
+    harness.polish.polishImpl = () =>
+      new Promise((resolve, reject) => {
+        pending.push({ resolve: (text) => resolve({ text, durationMs: 5 }), reject })
+      })
+    return pending
+  }
+
+  /** Every event the machine accepted, fields and all. */
+  function recordEvents(): DictationEvent[] {
+    const seen: DictationEvent[] = []
+    harness.machine.on('event', (event) => seen.push(event))
+    return seen
+  }
+
+  /** Record one take and release it. */
+  function take(): void {
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    orchestrator.end()
+  }
+
+  const ONE = 'Hello world, this is take one.'
+  const TWO = 'Hello world, this is take two.'
+
+  it('starts a new capture when pressed during polish', async () => {
+    const polishes = heldPolishes()
+    const seen = recordEvents()
+    take()
+    await vi.waitFor(() => expect(polishes).toHaveLength(1))
+    expect(orchestrator.phase).toBe('polishing')
+
+    orchestrator.begin()
+
+    expect(harness.busyPresses.count).toBe(0)
+    expect(orchestrator.phase).toBe('listening')
+    expect(harness.machine.state).toBe('listening')
+    expect(seen.at(-1)).toMatchObject({ state: 'listening', queued: 1 })
+    expect(harness.audio.calls.filter((call) => call === 'start')).toHaveLength(2)
+
+    orchestrator.cancel()
+    expectSettledIdle()
+  })
+
+  it('pastes in press order: the later take waits for the earlier one', async () => {
+    const polishes = heldPolishes()
+    const seen = recordEvents()
+    take()
+    await vi.waitFor(() => expect(polishes).toHaveLength(1))
+    take()
+    // The second take is transcribed, and waits: the model has one slot and
+    // the paste must come second anyway, so it polishes after the first lands.
+    await vi.waitFor(() => expect(harness.stt.transcribeCalls.length).toBeGreaterThanOrEqual(2))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(polishes).toHaveLength(1)
+    expect(harness.insertedText).toEqual([])
+    // With nothing recording, the pill shows the take that pastes next.
+    expect(seen.at(-1)).toMatchObject({ state: 'processing', stage: 'polishing', queued: 1 })
+
+    polishes[0]!.resolve(ONE)
+    await vi.waitFor(() => expect(polishes).toHaveLength(2))
+    expect(harness.insertedText).toEqual([ONE])
+    expect(orchestrator.phase).toBe('polishing')
+
+    polishes[1]!.resolve(TWO)
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+
+    expect(harness.insertedText).toEqual([ONE, TWO])
+    expect(harness.persisted).toHaveLength(2)
+    // One ✓, at the very end: an earlier take landing only moves the pill on.
+    expect(seen.filter((event) => event.state === 'inserted')).toHaveLength(1)
+    expect(seen.at(-1)).toMatchObject({ state: 'inserted' })
+    expectSettledIdle()
+  })
+
+  it('reads the cursor again for a queued take, after the earlier one has pasted', async () => {
+    const polishes = heldPolishes()
+    let before = ''
+    harness.deps.textBeforeCursor = () => before
+    harness.deps.injector.insert = vi.fn((text: string) => {
+      harness.insertedText.push(text)
+      before = text
+      return { ok: true, method: 'paste' } as const
+    })
+
+    take()
+    await vi.waitFor(() => expect(polishes).toHaveLength(1))
+    take()
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('polishing'))
+    polishes[0]!.resolve(ONE)
+    await vi.waitFor(() => expect(polishes).toHaveLength(2))
+    polishes[1]!.resolve(TWO)
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+
+    // Read at the press, the cursor was at an empty field and the second take
+    // would have been welded onto the first. Read at its turn, it is spaced.
+    expect(harness.insertedText).toEqual([ONE, ` ${TWO}`])
+    expectSettledIdle()
+  })
+
+  it('never edits a selection from a take pressed behind another', async () => {
+    const polishes = heldPolishes()
+    const seen = recordEvents()
+    take()
+    await vi.waitFor(() => expect(polishes).toHaveLength(1))
+
+    harness.deps.selection = () => 'the selected words'
+    orchestrator.begin()
+    expect(seen.at(-1)).toMatchObject({ state: 'listening', command: false })
+
+    orchestrator.cancel()
+    expectSettledIdle()
+  })
+
+  it('still pastes the later take when the earlier one fails, then says so', async () => {
+    const polishes = heldPolishes()
+    const seen = recordEvents()
+    let calls = 0
+    harness.deps.injector.insert = vi.fn((text: string): InjectionResult => {
+      calls += 1
+      if (calls === 1) return { ok: false, method: 'paste', error: 'Nothing took the paste' }
+      harness.insertedText.push(text)
+      return { ok: true, method: 'paste' }
+    })
+
+    take()
+    await vi.waitFor(() => expect(polishes).toHaveLength(1))
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+    polishes[0]!.resolve(ONE)
+    // The earlier take failed while this one records: marked, not shown.
+    await vi.waitFor(() =>
+      expect(seen.at(-1)).toMatchObject({ state: 'listening', queueFailed: true }),
+    )
+    expect(harness.machine.state).toBe('listening')
+    expect(harness.keptOnClipboard).toEqual([ONE])
+
+    orchestrator.end()
+    await vi.waitFor(() => expect(polishes).toHaveLength(2))
+    polishes[1]!.resolve(TWO)
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+
+    expect(harness.insertedText).toEqual([TWO])
+    // The failure is the last word, in place of the ✓.
+    expect(seen.some((event) => event.state === 'inserted')).toBe(false)
+    expect(seen.at(-1)).toMatchObject({ state: 'error', code: 'insert-failed' })
+    expectSettledIdle()
+  })
+
+  it('still pastes the earlier take when the later one fails first', async () => {
+    const polishes = heldPolishes()
+    const seen = recordEvents()
+    take()
+    await vi.waitFor(() => expect(polishes).toHaveLength(1))
+
+    // The speech engine dies under the second take, while the first polishes.
+    harness.stt.transcribeImpl = () => Promise.reject(new Error('engine died'))
+    take()
+    await vi.waitFor(() =>
+      expect(seen.at(-1)).toMatchObject({
+        state: 'processing',
+        stage: 'polishing',
+        queueFailed: true,
+      }),
+    )
+    expect(seen.at(-1)).not.toHaveProperty('queued')
+    expect(harness.rescued).toHaveLength(1)
+
+    polishes[0]!.resolve(ONE)
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+    expect(harness.insertedText).toEqual([ONE])
+    expect(seen.at(-1)).toMatchObject({ state: 'error', code: 'stt-failed' })
+    expectSettledIdle()
+  })
+
+  it('Esc discards only the take being recorded; the earlier one still pastes', async () => {
+    const polishes = heldPolishes()
+    const seen = recordEvents()
+    take()
+    await vi.waitFor(() => expect(polishes).toHaveLength(1))
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+
+    orchestrator.cancel({ scope: 'capture' })
+
+    expect(orchestrator.phase).toBe('polishing')
+    expect(seen.at(-1)).toMatchObject({ state: 'processing', stage: 'polishing' })
+    expect(seen.at(-1)).not.toHaveProperty('queued')
+
+    polishes[0]!.resolve(ONE)
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+    expect(harness.insertedText).toEqual([ONE])
+    expect(polishes).toHaveLength(1)
+    expect(seen.at(-1)).toMatchObject({ state: 'inserted' })
+    expectSettledIdle()
+  })
+
+  it('Esc with nothing recording does nothing', async () => {
+    const polishes = heldPolishes()
+    take()
+    await vi.waitFor(() => expect(polishes).toHaveLength(1))
+
+    orchestrator.cancel({ scope: 'capture' })
+    expect(orchestrator.phase).toBe('polishing')
+
+    polishes[0]!.resolve(ONE)
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+    expect(harness.insertedText).toEqual([ONE])
+    expectSettledIdle()
+  })
+
+  it('a full cancel stops every take and keeps the ones past listening', async () => {
+    const polishes = heldPolishes()
+    take()
+    await vi.waitFor(() => expect(polishes).toHaveLength(1))
+    orchestrator.begin()
+    feed(orchestrator, utterance())
+
+    orchestrator.cancel()
+
+    expect(harness.rescued.map((item) => item.message)).toEqual(['Stopped before it was pasted.'])
+    polishes[0]!.resolve(ONE)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(harness.insertedText).toEqual([])
+    expect(harness.events.at(-1)).toEqual({ state: 'idle' })
+    expectSettledIdle()
+  })
+
+  it('refuses a press that would leave four takes in flight', async () => {
+    const polishes = heldPolishes()
+    const seen = recordEvents()
+    for (let count = 1; count <= 3; count++) {
+      take()
+      await vi.waitFor(() => expect(seen.at(-1)).toMatchObject({ state: 'processing' }))
+    }
+    await vi.waitFor(() => expect(seen.at(-1)).toMatchObject({ queued: 2 }))
+
+    orchestrator.begin()
+    expect(harness.busyPresses.count).toBe(1)
+    expect(orchestrator.phase).toBe('polishing')
+
+    for (let count = 1; count <= 3; count++) {
+      await vi.waitFor(() => expect(polishes).toHaveLength(count))
+      polishes[count - 1]!.resolve(ONE)
+    }
+    await vi.waitFor(() => expect(orchestrator.phase).toBe('idle'))
+    expect(harness.insertedText).toHaveLength(3)
+    expectSettledIdle()
   })
 })

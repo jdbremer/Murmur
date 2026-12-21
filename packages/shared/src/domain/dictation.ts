@@ -171,6 +171,21 @@ export const DICTATION_ERROR_LABEL: Record<DictationErrorCode, string> = {
  * subscribes mid-utterance renders immediately; the high-rate updates in
  * between arrive on the dedicated `audio.level` event instead.
  */
+/**
+ * Takes in flight besides the one on the pill (orchestrator.ts). A press while
+ * an earlier take is still on its way starts a new take rather than being
+ * refused; the pill shows the take being recorded — or, once nothing records,
+ * the take that pastes next — and these mark the rest. Both are left out, not
+ * zero, when there is nothing to mark, so a lone dictation's events are
+ * exactly what they always were.
+ */
+const QueueMarks = {
+  /** Further takes not yet pasted: earlier ones while listening, later ones after. */
+  queued: z.number().int().positive().optional(),
+  /** A take failed while others were in flight; its error shows once all have settled. */
+  queueFailed: z.literal(true).optional(),
+}
+
 export const DictationEventSchema = z.discriminatedUnion('state', [
   z.object({ state: z.literal('idle') }),
   z.object({
@@ -181,14 +196,16 @@ export const DictationEventSchema = z.discriminatedUnion('state', [
     level: z.number().min(0).max(1).default(0),
     /** True when this utterance is editing a selection (PLAN §18.1). */
     command: z.boolean().default(false),
+    ...QueueMarks,
   }),
   z.object({
     state: z.literal('processing'),
     stage: z.enum(['transcribing', 'polishing']).default('transcribing'),
     /** True when this utterance is editing a selection (PLAN §18.1). */
     command: z.boolean().default(false),
+    ...QueueMarks,
   }),
-  z.object({ state: z.literal('inserting') }),
+  z.object({ state: z.literal('inserting'), ...QueueMarks }),
   z.object({
     state: z.literal('inserted'),
     charCount: z.number().int().nonnegative(),
