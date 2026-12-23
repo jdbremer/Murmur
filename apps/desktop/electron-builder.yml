@@ -149,6 +149,10 @@ nsis:
   perMachine: false
   createDesktopShortcut: true
   createStartMenuShortcut: true
+  # No spaces. The default is `Murmur Setup <version>.exe`; GitHub stores that
+  # with dots and latest.yml asks for it with hyphens, so every Windows update
+  # up to 0.7.0 was a 404.
+  artifactName: ${productName}-Setup-${version}.${ext}
 
 # Linux: AppImage (runs anywhere, no install) plus a .deb for apt users. x64
 # only for now — the sidecar prebuilds we fetch are x64, so an arm64 package

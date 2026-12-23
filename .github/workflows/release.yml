@@ -368,6 +368,20 @@ jobs:
       - name: Show what will be attached
         run: ls -la installers
 
+      # An installed copy downloads exactly the names in these feeds, and one
+      # that is not attached is an update that fails for everybody on it.
+      - name: Check that every update feed names a file being attached
+        run: |
+          failed=0
+          for feed in latest.yml latest-mac.yml latest-linux.yml; do
+            names="$(sed -n 's/^ *- url: //p' "installers/$feed")"
+            [ -n "$names" ] || { echo "::error::$feed is missing or empty"; failed=1; }
+            while IFS= read -r name; do
+              [ -z "$name" ] || [ -f "installers/$name" ] || { echo "::error::$feed names $name, which is not attached"; failed=1; }
+            done <<< "$names"
+          done
+          exit $failed
+
       - name: Replace any existing draft for this tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

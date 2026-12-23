@@ -54,7 +54,7 @@ and notarised, so it opens normally — no Gatekeeper warning, and none of the
 
 ### Windows
 
-Download `Murmur.Setup.<version>.exe` from the [latest release](https://github.com/jdbremer/Murmur/releases/latest).
+Download `Murmur-Setup-<version>.exe` from the [latest release](https://github.com/jdbremer/Murmur/releases/latest).
 
 **It is not code-signed yet**, so SmartScreen shows "Windows protected your PC"
 → _More info_ → _Run anyway_. Only accept that if you trust this build — Murmur
