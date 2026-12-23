@@ -312,9 +312,11 @@ jobs:
           for slice in mac-arm64 mac; do
             APP="apps/desktop/release/$slice/Murmur.app"
             [ -d "$APP" ] || continue
-            codesign -dv --verbose=2 "$APP" 2>&1 | grep -E "Authority|TeamIdentifier|flags" || true
-            if codesign --verify --deep --strict "$APP" 2>/dev/null \
-              && codesign -dv "$APP" 2>&1 | grep -q "Authority=Developer ID Application"; then
+            # The Authority lines need --verbose=2; plain -dv leaves them out.
+            details="$(codesign -d --verbose=2 "$APP" 2>&1 || true)"
+            grep -E "Authority|TeamIdentifier|flags" <<< "$details" || true
+            if codesign --verify --deep --strict "$APP" \
+              && grep -q "Authority=Developer ID Application" <<< "$details"; then
               echo "$slice: signed with a Developer ID"
             elif [ "$strict" = true ]; then
               echo "::error::$slice is not signed with a Developer ID — its update would fail to install for every user"
