@@ -36,6 +36,7 @@ import {
   DownloadRate,
   formatRate,
   formatRemaining,
+  offeredEntries,
   type ModelSort,
 } from './models/catalog-view'
 import { errorMessage } from '../../lib/errors'
@@ -50,7 +51,7 @@ import { errorMessage } from '../../lib/errors'
  * models found".
  *
  * The screen is built around one observation: almost nobody wants to *browse*
- * seventeen models. They want the right one. So the page opens with a single
+ * a catalog. They want the right one. So the page opens with a single
  * recommendation for this specific machine and its reasoning, and the full
  * catalog sits underneath it for the minority who came to compare — searchable
  * by publisher and licence, because "IBM" and "Apache-2.0" are what people
@@ -157,8 +158,14 @@ export function ModelsSection(): React.JSX.Element {
   // so the two halves of the page agree.
   const bestId = bestForMachine(models.catalog.models, kind, models.hardware.fits)?.id ?? null
 
+  const offered = offeredEntries(
+    models.catalog.models,
+    new Set(
+      [...installedIds, settings?.sttModelId, settings?.polishModelId].filter((id) => id != null),
+    ),
+  )
   const visible = catalogView({
-    entries: models.catalog.models,
+    entries: offered,
     kind,
     fits: models.hardware.fits,
     query,
@@ -179,6 +186,7 @@ export function ModelsSection(): React.JSX.Element {
     busy: busyModelId === entry.id,
     showRecommended: entry.id === bestId && runtimeReady,
     runtimeReady,
+    successor: models.catalog.models.find((other) => other.id === entry.supersededBy)?.displayName,
     onDownload: () => void download(entry.id),
     onPause: () => void cancel(entry.id),
     onSelect: () => void select(kind, entry.id),
@@ -267,7 +275,7 @@ export function ModelsSection(): React.JSX.Element {
 
         <div className="flex items-center gap-2.5">
           <span className="text-[12px] tabular-nums text-ink-faint">
-            {visible.length} of {countOfKind(models, kind)}
+            {visible.length} of {offered.filter((entry) => entry.kind === kind).length}
           </span>
           {/* The engine's own state, beside the list it governs — a model can
               be downloaded and selected and still not run. */}
@@ -324,10 +332,6 @@ export function ModelsSection(): React.JSX.Element {
       </div>
     </Section>
   )
-}
-
-function countOfKind(models: ModelsList, kind: ModelKind): number {
-  return models.catalog.models.filter((entry) => entry.kind === kind).length
 }
 
 /**
@@ -570,6 +574,8 @@ interface ModelCardProps {
   busy: boolean
   showRecommended: boolean
   runtimeReady: boolean
+  /** Name of the model that replaced this one; set only on a retired entry. */
+  successor: string | undefined
   onDownload: () => void
   onPause: () => void
   onSelect: () => void
@@ -587,6 +593,7 @@ function ModelCard({
   busy,
   showRecommended,
   runtimeReady,
+  successor,
   onDownload,
   onPause,
   onSelect,
@@ -615,6 +622,11 @@ function ModelCard({
           {showRecommended && !selected ? (
             <Badge tone="accent" title="The best fit for this machine">
               Best here
+            </Badge>
+          ) : null}
+          {successor ? (
+            <Badge tone="neutral" title={`Still works. ${successor} has replaced it.`}>
+              Retired
             </Badge>
           ) : null}
           {fit ? (

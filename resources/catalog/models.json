@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-08-25T00:00:00Z",
-  "notes": "Generated and verified against live Hugging Face metadata. Every URL is pinned to a repository revision and every sha256 is the file's real digest (LFS oid, or computed locally for small non-LFS files). Parakeet-TDT ships as a first-party ONNX conversion: NVIDIA publishes .nemo, safetensors and a GGUF but no ONNX, so Murmur exports it (scripts/models/export-parakeet.md) and hosts the result on its own GitHub release rather than listing a community re-upload. Those files are pinned by tag and sha256 rather than by a Hugging Face revision, because they are not on Hugging Face.",
+  "updatedAt": "2026-12-22T00:00:00Z",
+  "notes": "Generated and verified against live Hugging Face metadata. Every URL is pinned to a repository revision and every sha256 is the file's real digest (LFS oid, or computed locally for small non-LFS files). Parakeet-TDT ships as a first-party ONNX conversion: NVIDIA publishes .nemo, safetensors and a GGUF but no ONNX, so Murmur exports it (scripts/models/export-parakeet.md) and hosts the result on its own GitHub release rather than listing a community re-upload. Those files are pinned by tag and sha256 rather than by a Hugging Face revision, because they are not on Hugging Face. An entry with supersededBy is retired: it is kept so that anyone who has it can go on using it, and is not offered to anyone else.",
   "originPolicy": ["US"],
   "models": [
     {
@@ -24,8 +24,7 @@
           "filename": "ggml-large-v3-turbo-q5_0.bin"
         }
       ],
-      "recommended": true,
-      "notes": "OpenAI's Whisper large-v3-turbo, quantised to q5_0 and distributed as GGML by the whisper.cpp project's own model repo (ggerganov/whisper.cpp). The multilingual quality bar, and the recommended choice on 16 GB machines and above."
+      "notes": "OpenAI's Whisper large-v3-turbo, quantised to q5_0 and distributed as GGML by the whisper.cpp project's own model repo (ggerganov/whisper.cpp). The choice for languages Parakeet does not cover: Whisper knows about a hundred, Parakeet 25 European ones."
     },
     {
       "id": "whisper-small-en",
@@ -47,8 +46,7 @@
           "filename": "ggml-small.en.bin"
         }
       ],
-      "recommended": true,
-      "notes": "English-only Whisper small \u2014 the default on 8 GB machines, and the model Murmur was first brought up on. GGML conversion from the whisper.cpp model repo."
+      "notes": "English-only Whisper small — the lighter starter for smaller machines, and the model Murmur was first brought up on. GGML conversion from the whisper.cpp model repo."
     },
     {
       "id": "whisper-tiny-en",
@@ -92,6 +90,7 @@
           "filename": "ggml-model.bin"
         }
       ],
+      "supersededBy": "parakeet-ultra-int8",
       "notes": "First-party GGML release from the Distil-Whisper team (Hugging Face, New York). Around twice the speed of large-v3 at near-parity English accuracy. Worth noting the size: the repo ships one unquantised 1.4 GB file rather than a smaller quantised build."
     },
     {
@@ -138,7 +137,8 @@
           "filename": "generation_config.json"
         }
       ],
-      "notes": "Official ONNX export from Moonshine AI (formerly Useful Sensors, Mountain View CA). Weights come from moonshine-ai/moonshine; the tokenizer and generation config from the matching transformers repo. Takes raw 16 kHz audio \u2014 no mel front-end."
+      "supersededBy": "whisper-tiny-en",
+      "notes": "Official ONNX export from Moonshine AI (formerly Useful Sensors, Mountain View CA). Weights come from moonshine-ai/moonshine; the tokenizer and generation config from the matching transformers repo. Takes raw 16 kHz audio — no mel front-end."
     },
     {
       "id": "moonshine-tiny-onnx",
@@ -184,6 +184,7 @@
           "filename": "generation_config.json"
         }
       ],
+      "supersededBy": "whisper-tiny-en",
       "notes": "Smallest Moonshine. Same first-party sources as moonshine-base-onnx."
     },
     {
@@ -206,8 +207,8 @@
           "filename": "gemma-3-4B-it-QAT-Q4_0.gguf"
         }
       ],
-      "recommended": true,
-      "notes": "Google's quantisation-aware-trained Gemma 3 4B, GGUF-packaged by lmstudio-community. Google's own GGUF repo is licence-gated and refuses anonymous downloads, so Murmur cannot fetch it directly. The recommended polishing model on 16 GB and above."
+      "supersededBy": "gemma-4-e2b-it-qat-q4_0",
+      "notes": "Google's quantisation-aware-trained Gemma 3 4B, GGUF-packaged by lmstudio-community. Google's own GGUF repo is licence-gated and refuses anonymous downloads, so Murmur cannot fetch it directly. The recommended polishing model until Gemma 4 E2B matched it on the same 74 utterances and answered sooner."
     },
     {
       "id": "gemma-3-1b-it-qat-q4_0",
@@ -229,7 +230,8 @@
           "filename": "gemma-3-1B-it-QAT-Q4_0.gguf"
         }
       ],
-      "notes": "No longer the low-memory default, on measured evidence: asked to polish eight utterances that invite a reply, it answered four of them instead of editing them \u2014 emitting Python for \u201cwrite me a function that parses the config file\u201d \u2014 against one in eight for Granite 3.3 2B at the same memory tier. Still selectable, and the polish guard catches the replies. Same provenance as the 4B entry: an lmstudio-community GGUF of Google's official QAT weights, because Google's own repo is licence-gated."
+      "supersededBy": "granite-3.3-2b-instruct-q4_k_m",
+      "notes": "No longer the low-memory default, on measured evidence: asked to polish eight utterances that invite a reply, it answered four of them instead of editing them — emitting Python for “write me a function that parses the config file” — against one in eight for Granite 3.3 2B at the same memory tier. The polish guard catches the replies. Same provenance as the 4B entry: an lmstudio-community GGUF of Google's official QAT weights, because Google's own repo is licence-gated."
     },
     {
       "id": "phi-4-mini-instruct-q4_k_m",
@@ -251,7 +253,8 @@
           "filename": "Phi-4-mini-instruct-Q4_K_M.gguf"
         }
       ],
-      "notes": "MIT-licensed \u2014 the cleanest licence here for strict environments. Microsoft publishes ONNX but no first-party GGUF, so this is lmstudio-community's quantisation of microsoft/Phi-4-mini-instruct."
+      "supersededBy": "gemma-4-e2b-it-qat-q4_0",
+      "notes": "MIT-licensed — the cleanest licence here for strict environments. Microsoft publishes ONNX but no first-party GGUF, so this is lmstudio-community's quantisation of microsoft/Phi-4-mini-instruct."
     },
     {
       "id": "llama-3.2-3b-instruct-q4_k_m",
@@ -273,6 +276,7 @@
           "filename": "llama-3.2-3b-instruct-q4_k_m.gguf"
         }
       ],
+      "supersededBy": "granite-4.1-3b-instruct-q4_k_m",
       "notes": "Quantised by hugging-quants, Hugging Face's own quantisation org, from meta-llama/Llama-3.2-3B-Instruct (which is itself gated)."
     },
     {
@@ -295,6 +299,7 @@
           "filename": "llama-3.2-1b-instruct-q4_k_m.gguf"
         }
       ],
+      "supersededBy": "granite-3.3-2b-instruct-q4_k_m",
       "notes": "Same provenance as the 3B entry: hugging-quants GGUF of Meta's official weights."
     },
     {
@@ -317,7 +322,8 @@
           "filename": "olmo-2-1124-7B-instruct-Q4_K_M.gguf"
         }
       ],
-      "notes": "First-party GGUF from AI2. Fully open \u2014 the training data as well as the weights \u2014 under Apache-2.0, which makes it the easiest model here to put in front of a legal team."
+      "supersededBy": "gemma-4-e2b-it-qat-q4_0",
+      "notes": "First-party GGUF from AI2. Fully open — the training data as well as the weights — under Apache-2.0, which makes it the easiest model here to put in front of a legal team."
     },
     {
       "id": "granite-3.3-2b-instruct-q4_k_m",
@@ -362,7 +368,7 @@
           "filename": "granite-4.1-3b-Q4_K_M.gguf"
         }
       ],
-      "notes": "First-party GGUF from IBM, Apache-2.0. Successor to the Granite 3.3 2B entry, which stays listed so an existing install is not orphaned. Granite is tuned for following instructions rather than for open-ended generation, which is what a polish pass wants \u2014 the failure that matters here is a model improving your sentence instead of cleaning it up."
+      "notes": "First-party GGUF from IBM, Apache-2.0. Successor to the Granite 3.3 2B entry, which stays listed as the low-memory default. Granite is tuned for following instructions rather than for open-ended generation, which is what a polish pass wants — the failure that matters here is a model improving your sentence instead of cleaning it up."
     },
     {
       "id": "granite-4.2-3b-q4_k_m",
@@ -384,7 +390,7 @@
           "filename": "granite-4.2-3b-Q4_K_M.gguf"
         }
       ],
-      "notes": "First-party GGUF from IBM, Apache-2.0. Successor to the Granite 4.1 3B entry, which stays listed so an existing install is not orphaned. 4.2 adds a built-in reasoning mode, and it is markedly more sensitive than 4.1 to a transcript that reads as a request. Head to head on the same ten utterances, same prompt, same guard: 4.1 kept 10 of 10, 4.2 kept 6, and every one it lost was an utterance addressed to somebody \u2014 \"can you give me the command I need to run\" came back answered (\"I don't have enough context...\") rather than tidied, despite a system prompt that says in as many words never to answer a question in the transcript. That is a prompt weakness as much as a model one: the transcript is passed as an ordinary user turn with nothing marking it as data, which instruct-tuned models handle anyway and assistant-tuned ones do not. Marking it explicitly recovers most of the gap (0 of 4 to 3 of 4 on the failing cases) but leaks the markers into the output often enough not to ship as-is. Until that prompt work is done and re-measured across every listed model, prefer 4.1 for polishing. 4.2 remains the better model for Ask, where deliberation is the job."
+      "notes": "First-party GGUF from IBM, Apache-2.0. Successor to the Granite 4.1 3B entry, which stays listed because it is the better polisher of the two. 4.2 adds a built-in reasoning mode, and it is markedly more sensitive than 4.1 to a transcript that reads as a request. Head to head on the same ten utterances, same prompt, same guard: 4.1 kept 10 of 10, 4.2 kept 6, and every one it lost was an utterance addressed to somebody — \"can you give me the command I need to run\" came back answered (\"I don't have enough context...\") rather than tidied, despite a system prompt that says in as many words never to answer a question in the transcript. That is a prompt weakness as much as a model one: the transcript is passed as an ordinary user turn with nothing marking it as data, which instruct-tuned models handle anyway and assistant-tuned ones do not. Marking it explicitly recovers most of the gap (0 of 4 to 3 of 4 on the failing cases) but leaks the markers into the output often enough not to ship as-is. Until that prompt work is done and re-measured across every listed model, prefer 4.1 for polishing. 4.2 remains the better model for Ask, where deliberation is the job."
     },
     {
       "id": "gemma-4-e2b-it-qat-q4_0",
@@ -406,7 +412,8 @@
           "filename": "gemma-4-E2B_q4_0-it.gguf"
         }
       ],
-      "notes": "Google's own quantisation-aware-trained GGUF. Unlike the Gemma 3 QAT repo, this one serves without a Hugging Face token, so it is pinned first-party rather than to a community re-package. The repo's mmproj file is the vision projector and is deliberately not downloaded \u2014 polishing is text-only, and it would add ~1 GB for nothing. Measured with scripts/polish-eval over 74 utterances from one real archive, two runs each: 74/74 both times, against 73-74 for Granite 4.1 3B Instruct and 74/74 for Gemma 3 4B on the same set \u2014 and the quickest of the three, at a median 483 ms against 595 and 625. The largest file of the three at 3.1 GB, which is where that speed is paid for."
+      "recommended": true,
+      "notes": "Google's own quantisation-aware-trained GGUF. Unlike the Gemma 3 QAT repo, this one serves without a Hugging Face token, so it is pinned first-party rather than to a community re-package. The repo's mmproj file is the vision projector and is deliberately not downloaded — polishing is text-only, and it would add ~1 GB for nothing. Measured with scripts/polish-eval over 74 utterances from one real archive, two runs each: 74/74 both times, against 73-74 for Granite 4.1 3B Instruct and 74/74 for Gemma 3 4B on the same set — and the quickest of the three, at a median 483 ms against 595 and 625. The largest file of the three at 3.1 GB, which is where that speed is paid for. The recommended polishing model on 16 GB and above."
     },
     {
       "id": "gemma-4-e4b-it-qat-q4_0",
@@ -428,7 +435,7 @@
           "filename": "gemma-4-E4B_q4_0-it.gguf"
         }
       ],
-      "notes": "Google's own quantisation-aware-trained GGUF, and the largest polish entry in the catalog. Served without a Hugging Face token, so it is pinned first-party. The repo's mmproj (vision) file is deliberately not downloaded \u2014 polishing is text-only."
+      "notes": "Google's own quantisation-aware-trained GGUF, and the largest polish entry in the catalog. Served without a Hugging Face token, so it is pinned first-party. The repo's mmproj (vision) file is deliberately not downloaded — polishing is text-only."
     },
     {
       "id": "parakeet-tdt-0.6b-v3-int8",
@@ -474,7 +481,8 @@
           "filename": "vocab.json"
         }
       ],
-      "notes": "Weights are NVIDIA's, unmodified, from nvidia/parakeet-tdt-0.6b-v3 (CC-BY-4.0). NVIDIA publishes .nemo, safetensors and a GGUF but no ONNX, so the conversion is Murmur's own: exported by scripts/models/export_parakeet.py in this repository and hosted on its own releases rather than a third-party re-upload, so \u201cwho converted this\u201d has an answer you can go and check. Quantised block-wise (int8 in blocks of 32, each with its own scale), from revision 541d1f99. The first release of this entry used per-channel dynamic int8, which matched PyTorch on synthesised sentences but not on real speech: on 500 public clips from five Open ASR Leaderboard sets it averaged 12.4% WER, against 8.5% for these files, which cost about 330 MB more. These give the same transcript as PyTorch on all 11 parity clips. A transducer also stays silent through silence instead of inventing text, which matters most for meeting capture, where most of an hour is nobody speaking."
+      "supersededBy": "parakeet-ultra-int8",
+      "notes": "Weights are NVIDIA's, unmodified, from nvidia/parakeet-tdt-0.6b-v3 (CC-BY-4.0). NVIDIA publishes .nemo, safetensors and a GGUF but no ONNX, so the conversion is Murmur's own: exported by scripts/models/export_parakeet.py in this repository and hosted on its own releases rather than a third-party re-upload, so “who converted this” has an answer you can go and check. Quantised block-wise (int8 in blocks of 32, each with its own scale), from revision 541d1f99. The first release of this entry used per-channel dynamic int8, which matched PyTorch on synthesised sentences but not on real speech: on 500 public clips from five Open ASR Leaderboard sets it averaged 12.4% WER, against 8.5% for these files, which cost about 330 MB more. These give the same transcript as PyTorch on all 11 parity clips. A transducer also stays silent through silence instead of inventing text, which matters most for meeting capture, where most of an hour is nobody speaking."
     },
     {
       "id": "parakeet-ultra-int8",
@@ -520,6 +528,7 @@
           "filename": "vocab.json"
         }
       ],
+      "recommended": true,
       "notes": "Weights are Moondream's (M87 Labs, Inc., Seattle), unmodified, from moondream/parakeet-ultra at revision 73175eb7 (CC-BY-4.0): a post-training of NVIDIA's Parakeet-TDT 0.6B v3 with the same architecture, tokenizer and 25 languages, published as weights only. The conversion is Murmur's own: exported by scripts/models/export_parakeet.py in this repository, with the feature extractor and tokenizer taken from nvidia/parakeet-tdt-0.6b-v3 after checking the tokenizer files are identical, and hosted on its own release rather than a third-party re-upload. The weights also carry a small voice-activity head that the transducer does not use, which the export leaves out. Quantised block-wise (int8 in blocks of 32, each with its own scale), because the per-channel recipe v3 first shipped with measurably costs accuracy on real speech. It gives the same transcript as PyTorch on all 11 parity clips, and on 500 public clips from five Open ASR Leaderboard sets it averages 8.0% WER, against 8.5% for Parakeet-TDT 0.6B v3 quantised the same way. Not on the Open ASR Leaderboard itself; Moondream's own figures, better than v3 on every set they report, are on the model card."
     },
     {
@@ -548,7 +557,8 @@
           "filename": "tokenizer.json"
         }
       ],
-      "notes": "Weights are IBM's, unmodified, from ibm-granite/granite-speech-5.0-470m-turboctc (Apache-2.0). IBM publishes safetensors with a custom architecture and no ONNX, so the conversion is Murmur's own: exported by scripts/models/export_granite_speech.py in this repository and hosted on its own release rather than a third-party re-upload, so \"who converted this\" has an answer you can go and check. One graph edit was needed and is asserted bit-identical before every export; the result was verified against PyTorch from 1.28s to 18s of audio, worst logit difference 0.00056, same transcript character for character. English only, and non-autoregressive \u2014 it emits one distribution per frame rather than predicting the next word, so it cannot drift into inventing a sentence."
+      "supersededBy": "parakeet-ultra-int8",
+      "notes": "Weights are IBM's, unmodified, from ibm-granite/granite-speech-5.0-470m-turboctc (Apache-2.0). IBM publishes safetensors with a custom architecture and no ONNX, so the conversion is Murmur's own: exported by scripts/models/export_granite_speech.py in this repository and hosted on its own release rather than a third-party re-upload, so \"who converted this\" has an answer you can go and check. One graph edit was needed and is asserted bit-identical before every export; the result was verified against PyTorch from 1.28s to 18s of audio, worst logit difference 0.00056, same transcript character for character. English only, and non-autoregressive — it emits one distribution per frame rather than predicting the next word, so it cannot drift into inventing a sentence."
     }
   ]
 }

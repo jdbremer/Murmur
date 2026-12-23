@@ -426,7 +426,7 @@ const settingsFields = {
   livePartials: z.boolean(),
   /**
    * The accuracy pass for a streaming speech model: at release, decode the
-   * whole recording again with Parakeet v3 (when it is downloaded) and polish
+   * whole recording again with Parakeet (when it is downloaded) and polish
    * that instead of the streamed text. Costs about a second of wait on a long
    * dictation; docs/streaming-stt-2026-12-13.md has the numbers.
    */
@@ -435,6 +435,8 @@ const settingsFields = {
   sttModelId: z.string().min(1).nullable(),
   /** Catalog id of the active polish model; `null` when polishing is off. */
   polishModelId: z.string().min(1).nullable(),
+  /** Retired models whose "this has been replaced" notice was answered "keep". */
+  dismissedModelNotices: z.array(z.string().min(1)),
   externalEndpoint: ExternalEndpointSchema.nullable(),
   /**
    * An OpenAI-compatible transcription endpoint to dictate through instead of a
@@ -520,6 +522,7 @@ export const SettingsSchema = z.object({
   streamingRedecode: settingsFields.streamingRedecode.default(false),
   sttModelId: settingsFields.sttModelId.default(null),
   polishModelId: settingsFields.polishModelId.default(null),
+  dismissedModelNotices: settingsFields.dismissedModelNotices.default([]),
   externalEndpoint: settingsFields.externalEndpoint.default(null),
   sttEndpoint: settingsFields.sttEndpoint.default(null),
   appearance: settingsFields.appearance.default('system'),

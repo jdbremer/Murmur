@@ -3,8 +3,8 @@ import type { HardwareFit, ModelEntry, ModelKind } from '@murmur/shared'
 /**
  * Turning the catalog into the list on screen (PLAN §8).
  *
- * Seventeen models across two kinds is past the point where a flat list is a
- * choice — it is a wall — so this is the search, the sort and the "what should
+ * A flat list of every model across two kinds is not a choice — it is a wall —
+ * so this is the search, the sort and the "what should
  * I pick" answer, all pure so the ordering can be tested rather than trusted.
  *
  * The important one is {@link bestForMachine}. Every other model manager makes
@@ -25,6 +25,20 @@ export interface CatalogViewOptions {
   installedIds?: ReadonlySet<string>
   /** Hide anything not already on disk. */
   installedOnly?: boolean
+}
+
+/**
+ * The entries worth showing: everything current, plus any retired model the
+ * user already has, or has selected.
+ *
+ * A retired entry has to stay visible to them — it is the only place they can
+ * switch away from it or free its disk space.
+ */
+export function offeredEntries(
+  entries: readonly ModelEntry[],
+  keep: ReadonlySet<string>,
+): ModelEntry[] {
+  return entries.filter((entry) => !entry.supersededBy || keep.has(entry.id))
 }
 
 /** How good a fit is, for sorting. Higher is better. */
@@ -107,13 +121,16 @@ export function catalogView(options: CatalogViewOptions): ModelEntry[] {
  * Falls back to a `tight` fit rather than returning nothing, because "nothing
  * is suitable" is a worse answer than "this one, and here is the caveat" — the
  * caller renders the fit badge either way.
+ *
+ * Never a retired model, even an installed one: this is advice about what to
+ * use next, and the catalog has already said what replaced it.
  */
 export function bestForMachine(
   entries: readonly ModelEntry[],
   kind: ModelKind,
   fits: Readonly<Record<string, HardwareFit>>,
 ): ModelEntry | null {
-  const ofKind = entries.filter((entry) => entry.kind === kind)
+  const ofKind = entries.filter((entry) => entry.kind === kind && !entry.supersededBy)
   if (ofKind.length === 0) return null
 
   const pick = (fit: HardwareFit): ModelEntry | null => {
@@ -129,6 +146,38 @@ export function bestForMachine(
   }
 
   return pick('runsWell') ?? pick('tight') ?? null
+}
+
+export interface RetiredInUse {
+  retired: ModelEntry
+  replacement: ModelEntry
+}
+
+/**
+ * The selected models that have been retired, each with what to use instead.
+ *
+ * The replacement is the catalog's own successor unless it does not suit this
+ * machine — Parakeet on an Intel Mac — and then it is whatever is best here.
+ * With nothing suitable to offer, or once the user has said to keep the model,
+ * there is nothing to say.
+ */
+export function retiredInUse(options: {
+  entries: readonly ModelEntry[]
+  fits: Readonly<Record<string, HardwareFit>>
+  selected: readonly (string | null)[]
+  dismissed: readonly string[]
+}): RetiredInUse[] {
+  const { entries, fits, selected, dismissed } = options
+  return entries.flatMap((retired) => {
+    if (!retired.supersededBy || !selected.includes(retired.id)) return []
+    if (dismissed.includes(retired.id)) return []
+    const successor = entries.find((entry) => entry.id === retired.supersededBy)
+    const replacement =
+      successor && fits[successor.id] !== 'notRecommended'
+        ? successor
+        : bestForMachine(entries, retired.kind, fits)
+    return replacement ? [{ retired, replacement }] : []
+  })
 }
 
 /**

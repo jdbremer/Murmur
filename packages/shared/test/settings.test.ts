@@ -39,6 +39,7 @@ describe('SettingsSchema', () => {
       appearance: 'system',
       hubSidebarCollapsed: false,
       askRailCollapsed: false,
+      dismissedModelNotices: [],
       onboardingCompleted: false,
       commandModeEnabled: true,
       soundCuesEnabled: true,

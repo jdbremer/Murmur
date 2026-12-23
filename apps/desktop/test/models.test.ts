@@ -212,6 +212,22 @@ describe('hardware advisor (PLAN §14)', () => {
     expect(report.machine.totalRamGb).toBe(8)
   })
 
+  it('never suggests an ONNX model to the Intel Mac build, which has no ONNX runtime', () => {
+    const models = [
+      entry({ id: 'onnx', ramTierGb: 8, engine: 'onnx-runtime' }),
+      entry({ id: 'whisper', ramTierGb: 8 }),
+    ]
+    expect(buildHardwareReport(models, intel(32), 'darwin').fits).toEqual({
+      onnx: 'notRecommended',
+      whisper: 'tight',
+    })
+    // Rosetta: an Apple chip running the x64 app is missing the same binary.
+    const rosetta = { ...appleSilicon(32), arch: 'x64' }
+    expect(buildHardwareReport(models, rosetta, 'darwin').fits['onnx']).toBe('notRecommended')
+    // Windows and Linux x64 do ship it.
+    expect(buildHardwareReport(models, intel(32), 'win32').fits['onnx']).toBe('tight')
+  })
+
   it('detects the real machine without throwing', () => {
     const machine = detectMachine()
     expect(machine.totalRamGb).toBeGreaterThan(0)

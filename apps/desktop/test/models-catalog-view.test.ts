@@ -8,6 +8,8 @@ import {
   DownloadRate,
   formatRate,
   formatRemaining,
+  offeredEntries,
+  retiredInUse,
 } from '../src/renderer/hub/sections/models/catalog-view'
 
 const entry = (overrides: Partial<ModelEntry> & Pick<ModelEntry, 'id'>): ModelEntry => ({
@@ -163,7 +165,56 @@ describe('catalogView', () => {
   })
 })
 
+describe('offeredEntries', () => {
+  const retired = entry({ id: 'old', supersededBy: 'turbo' })
+
+  it('hides a retired model from someone who does not have it', () => {
+    const ids = offeredEntries([...CATALOG, retired], new Set()).map((e) => e.id)
+    expect(ids).toEqual(CATALOG.map((e) => e.id))
+  })
+
+  it('keeps it for someone who does, so it can still be used or deleted', () => {
+    const ids = offeredEntries([...CATALOG, retired], new Set(['old'])).map((e) => e.id)
+    expect(ids).toContain('old')
+  })
+})
+
+describe('retiredInUse', () => {
+  const entries = [...CATALOG, entry({ id: 'old', supersededBy: 'turbo' })]
+  const ask = (overrides: Partial<Parameters<typeof retiredInUse>[0]> = {}): string[] =>
+    retiredInUse({
+      entries,
+      fits: fits(),
+      selected: ['old', 'gemma'],
+      dismissed: [],
+      ...overrides,
+    }).map(({ retired, replacement }) => `${retired.id} → ${replacement.id}`)
+
+  it('names the replacement for a retired model in use', () => {
+    expect(ask()).toEqual(['old → turbo'])
+  })
+
+  it('says nothing about a retired model that is not selected', () => {
+    expect(ask({ selected: ['small', 'gemma'] })).toEqual([])
+    expect(ask({ selected: [null, null] })).toEqual([])
+  })
+
+  it('stays quiet once the user has chosen to keep it', () => {
+    expect(ask({ dismissed: ['old'] })).toEqual([])
+  })
+
+  it('offers what this machine can run when the successor does not suit it', () => {
+    expect(ask({ fits: fits({ turbo: 'notRecommended' }) })).toEqual(['old → small'])
+  })
+})
+
 describe('bestForMachine', () => {
+  it('never suggests a retired model', () => {
+    const retired = entry({ id: 'old', ramTierGb: 64, recommended: true, supersededBy: 'turbo' })
+    const best = bestForMachine([...CATALOG, retired], 'stt', fits({ old: 'runsWell' }))
+    expect(best?.id).toBe('turbo')
+  })
+
   it('offers the most capable model that still runs well', () => {
     expect(bestForMachine(CATALOG, 'stt', fits())?.id).toBe('turbo')
   })

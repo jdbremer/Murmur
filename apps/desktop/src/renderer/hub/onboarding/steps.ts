@@ -167,8 +167,8 @@ export function isSkippable(step: OnboardingStepId): boolean {
 
 /** PLAN §17.2 / §14: one opinionated pair per hardware tier. */
 const RECOMMENDED_PAIR = {
-  stt: 'whisper-large-v3-turbo-q5_0',
-  polish: 'gemma-3-4b-it-qat-q4_0',
+  stt: 'parakeet-ultra-int8',
+  polish: 'gemma-4-e2b-it-qat-q4_0',
 } as const
 /**
  * The 8 GB tier polishes with Granite 2B rather than a 1B, on measured
@@ -219,7 +219,7 @@ export function starterOptions(
     'recommended',
     'Recommended for this Mac',
     bigPairFits
-      ? 'The multilingual quality bar, plus the polishing model that rewrites best at this size.'
+      ? 'Our most accurate speech model, for English and 24 other European languages, plus our best polishing model at this size. For any other language, pick Whisper large-v3-turbo in Models.'
       : 'Sized for this machine’s memory: fast English transcription and a small polishing model.',
     recommended,
     catalog,
@@ -264,7 +264,8 @@ function buildOption(
 }
 
 /**
- * Find a catalog entry by id, falling back to the smallest model of that kind.
+ * Find a catalog entry by id, falling back to the smallest current model of
+ * that kind.
  *
  * The catalog is updatable independently of the app (PLAN §8), so an id
  * hard-coded here can legitimately disappear. Onboarding must still offer
@@ -278,7 +279,7 @@ function resolve(
   const exact = catalog.find((entry) => entry.id === id)
   if (exact) return exact
   const sameKind = catalog
-    .filter((entry) => entry.kind === kind)
+    .filter((entry) => entry.kind === kind && !entry.supersededBy)
     .sort((left, right) => left.sizeBytes - right.sizeBytes)
   return sameKind[0] ?? null
 }

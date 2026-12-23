@@ -91,6 +91,17 @@ describe('resources/catalog/models.json', () => {
     }
   })
 
+  it('replaces every retired model with a current one of the same kind', () => {
+    for (const model of catalog.models) {
+      if (!model.supersededBy) continue
+      const successor = catalog.models.find((other) => other.id === model.supersededBy)
+      expect(successor, `${model.id} → ${model.supersededBy}`).toBeDefined()
+      expect(successor?.kind, model.id).toBe(model.kind)
+      expect(successor?.supersededBy, `${model.id} points at a retired model`).toBeUndefined()
+      expect(model.recommended, `${model.id} is retired and recommended`).not.toBe(true)
+    }
+  })
+
   it('pins every URL to an immutable revision or release tag', () => {
     // Two shapes, because Parakeet's ONNX is Murmur's own conversion and cannot
     // live on Hugging Face. Both are immutable: a Hugging Face revision is a

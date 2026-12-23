@@ -360,7 +360,7 @@ export function SettingsSection(): React.JSX.Element {
         </Row>
         <Row
           label="Re-check with Parakeet at release"
-          hint="With a streaming speech model, transcribe the whole recording again with Parakeet v3 when you release the key, and use that. A little more accurate before polishing, and about a second slower. Needs Parakeet v3 downloaded."
+          hint="With a streaming speech model, transcribe the whole recording again with Parakeet when you release the key, and use that. A little more accurate before polishing, and about a second slower. Needs Parakeet Ultra downloaded (or v3, if you already have it)."
         >
           <Toggle
             label="Re-check with Parakeet at release"

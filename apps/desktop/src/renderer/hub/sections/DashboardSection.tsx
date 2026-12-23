@@ -17,6 +17,7 @@ import { useEngines } from '../../hooks/useEngines'
 import { useInsights } from '../../hooks/useInsights'
 import { useSettings } from '../../hooks/useSettings'
 import { useNavigate, type SectionId } from '../navigation'
+import { RetiredModelNotice } from '../components/RetiredModelNotice'
 import { useToast } from '../components/ToastHost'
 import { greeting, readiness, type Readiness, type ReadinessIssue } from './dashboard/readiness'
 import { dailyWords } from './insights/series'
@@ -124,6 +125,7 @@ export function DashboardSection(): React.JSX.Element {
     >
       <div className="space-y-4">
         <ReadinessHero status={status} settings={settings} onNavigate={navigate} />
+        <RetiredModelNotice />
 
         {insights ? (
           <div className="grid gap-4 @xl:grid-cols-3">

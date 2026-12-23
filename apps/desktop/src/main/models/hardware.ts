@@ -44,14 +44,25 @@ function isAppleSilicon(architecture: string): boolean {
   return /Apple\s+M\d/i.test(model)
 }
 
-/** Badge every entry for this machine. */
+/**
+ * Badge every entry for this machine.
+ *
+ * `onnxruntime-node` ships no Intel macOS binary, so an ONNX model cannot load
+ * there however much memory there is. Keyed on the process architecture, not
+ * the chip: the x64 build under Rosetta is missing the same binary.
+ */
 export function buildHardwareReport(
   entries: readonly ModelEntry[],
   machine: MachineProfile = detectMachine(),
+  platform: NodeJS.Platform = process.platform,
 ): HardwareReport {
+  const noOnnx = platform === 'darwin' && machine.arch === 'x64'
   const fits: Record<string, HardwareFit> = {}
   for (const entry of entries) {
-    fits[entry.id] = fitForMachine(machine, entry.ramTierGb)
+    fits[entry.id] =
+      noOnnx && entry.engine === 'onnx-runtime'
+        ? 'notRecommended'
+        : fitForMachine(machine, entry.ramTierGb)
   }
   return { machine, fits }
 }

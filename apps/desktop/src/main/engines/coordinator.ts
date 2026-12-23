@@ -51,11 +51,15 @@ export interface EngineCoordinatorOptions {
 }
 
 /**
- * The offline model the accuracy pass decodes with (settings:
- * streamingRedecode): the catalog's most accurate English model, and the one
- * docs/streaming-stt-2026-12-13.md measured against the streaming model.
+ * The offline models the accuracy pass can decode with (settings:
+ * streamingRedecode), best first; the first one installed is used. Ultra is the
+ * catalog's most accurate, and v3 — retired, but still on people's disks — is
+ * the one docs/streaming-stt-2026-12-13.md measured against the streaming model.
  */
-export const REDECODE_MODEL_ID = 'parakeet-tdt-0.6b-v3-int8'
+export const REDECODE_MODEL_IDS: readonly string[] = [
+  'parakeet-ultra-int8',
+  'parakeet-tdt-0.6b-v3-int8',
+]
 
 export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
   readonly #options: EngineCoordinatorOptions
@@ -160,12 +164,13 @@ export class EngineCoordinator extends EventEmitter<EngineCoordinatorEvents> {
    * one at every release would not fit in the wait.
    */
   async #applyOffline(settings: Settings): Promise<void> {
-    const ref =
+    const wanted =
       settings.streamingRedecode &&
       !settings.sttEndpoint &&
-      settings.sttModelId !== REDECODE_MODEL_ID
-        ? this.#options.models.resolve(REDECODE_MODEL_ID)
-        : null
+      !REDECODE_MODEL_IDS.includes(settings.sttModelId ?? '')
+    const ref = wanted
+      ? (REDECODE_MODEL_IDS.map((id) => this.#options.models.resolve(id)).find(Boolean) ?? null)
+      : null
     if (!ref || ref.engine !== 'onnx-runtime') {
       const engine = this.#offline
       this.#offline = null

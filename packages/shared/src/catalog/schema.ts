@@ -65,6 +65,13 @@ export const ModelEntrySchema = z
     quant: z.string().min(1),
     files: z.array(ModelFileSchema).min(1),
     recommended: z.boolean().optional(),
+    /**
+     * Retires the entry in favour of this id. A retired model is offered to
+     * nobody new, but stays in the file: the catalog is how an installed model
+     * is found again, so deleting the entry would break it for everyone who
+     * already uses it.
+     */
+    supersededBy: z.string().min(1).optional(),
     notes: z.string().optional(),
   })
   .strict()

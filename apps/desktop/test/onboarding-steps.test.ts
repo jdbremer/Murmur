@@ -33,11 +33,11 @@ function entry(id: string, kind: 'stt' | 'polish', sizeBytes: number): ModelEntr
 }
 
 const CATALOG: ModelEntry[] = [
-  entry('whisper-large-v3-turbo-q5_0', 'stt', 574_000_000),
+  entry('parakeet-ultra-int8', 'stt', 959_000_000),
   entry('whisper-small-en', 'stt', 487_000_000),
   entry('whisper-tiny-en', 'stt', 77_000_000),
-  entry('gemma-3-4b-it-qat-q4_0', 'polish', 2_363_000_000),
-  entry('gemma-3-1b-it-qat-q4_0', 'polish', 720_000_000),
+  entry('gemma-4-e2b-it-qat-q4_0', 'polish', 3_350_000_000),
+  entry('granite-3.3-2b-instruct-q4_k_m', 'polish', 1_545_000_000),
 ]
 
 function hardware(fits: Record<string, 'runsWell' | 'tight' | 'notRecommended'>): HardwareReport {
@@ -89,13 +89,13 @@ describe('navigation', () => {
 describe('starterOptions', () => {
   it('offers the recommended pair when the hardware advisor approves it', () => {
     const options = starterOptions(hardware({}), CATALOG)
-    expect(options[0]?.sttId).toBe('whisper-large-v3-turbo-q5_0')
-    expect(options[0]?.polishId).toBe('gemma-3-4b-it-qat-q4_0')
+    expect(options[0]?.sttId).toBe('parakeet-ultra-int8')
+    expect(options[0]?.polishId).toBe('gemma-4-e2b-it-qat-q4_0')
     expect(options[1]?.sttId).toBe('whisper-small-en')
   })
 
   it('steps the recommendation down when the advisor says the big pair is tight', () => {
-    const options = starterOptions(hardware({ 'gemma-3-4b-it-qat-q4_0': 'tight' }), CATALOG)
+    const options = starterOptions(hardware({ 'gemma-4-e2b-it-qat-q4_0': 'tight' }), CATALOG)
     expect(options[0]?.sttId).toBe('whisper-small-en')
     // The smaller option becomes the minimal pair, with polishing off.
     expect(options[1]?.sttId).toBe('whisper-tiny-en')
@@ -103,9 +103,19 @@ describe('starterOptions', () => {
   })
 
   it('falls back to the smallest model of a kind when a pinned id is missing', () => {
-    const noTurbo = CATALOG.filter((candidate) => candidate.id !== 'whisper-large-v3-turbo-q5_0')
-    const options = starterOptions(hardware({}), noTurbo)
+    const noUltra = CATALOG.filter((candidate) => candidate.id !== 'parakeet-ultra-int8')
+    const options = starterOptions(hardware({}), noUltra)
     // The exact id is gone; something of the right kind is still offered.
+    expect(options[0]?.sttId).toBe('whisper-tiny-en')
+  })
+
+  it('never falls back to a retired model, however small', () => {
+    const retired = {
+      ...entry('moonshine-tiny-onnx', 'stt', 30_000_000),
+      supersededBy: 'whisper-tiny-en',
+    }
+    const noUltra = CATALOG.filter((candidate) => candidate.id !== 'parakeet-ultra-int8')
+    const options = starterOptions(hardware({}), [retired, ...noUltra])
     expect(options[0]?.sttId).toBe('whisper-tiny-en')
   })
 
